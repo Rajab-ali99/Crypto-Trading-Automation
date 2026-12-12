@@ -80,6 +80,81 @@ class BinanceAdapter extends ExchangeAdapter {
         status: symbol.status,
       }));
   }
+
+
+  // Place a new order on Binance
+  async placeOrder(orderParams) {
+    const response = await this.client.restAPI.newOrder(orderParams);
+    return response.data();
+  }
+
+  // Retrieve an existing order
+  async getOrder(orderParams) {
+    const response = await this.client.restAPI.getOrder(orderParams);
+    return response.data();
+  }
+
+  // Cancel an existing order
+  async cancelOrder(orderParams) {
+    const response = await this.client.restAPI.deleteOrder(orderParams);
+    return response.data();
+  }
+
+  // Retrieve currently open orders
+  async getOpenOrders(orderParams = {}) {
+    const response = await this.client.restAPI.getOpenOrders(orderParams);
+    return response.data();
+  }
+  // Retrieve trading rules for a specific symbol
+  async getSymbolInfo(symbol) {
+  if (!symbol) {
+    throw new Error("Symbol is required");
+  }
+
+  const response = await this.client.restAPI.exchangeInfo({
+    symbol: symbol.toUpperCase(),
+  });
+
+  const data = await response.data();
+
+  const symbolInfo = data.symbols?.[0];
+
+  if (!symbolInfo) {
+    throw new Error(`Trading rules not found for ${symbol}`);
+  }
+
+  const filters = symbolInfo.filters.reduce((result, filter) => {
+    result[filter.filterType] = filter;
+    return result;
+  }, {});
+
+  return {
+    symbol: symbolInfo.symbol,
+    status: symbolInfo.status,
+    baseAsset: symbolInfo.baseAsset,
+    quoteAsset: symbolInfo.quoteAsset,
+
+    priceFilter: filters.PRICE_FILTER
+      ? {
+          minPrice: filters.PRICE_FILTER.minPrice,
+          maxPrice: filters.PRICE_FILTER.maxPrice,
+          tickSize: filters.PRICE_FILTER.tickSize,
+        }
+      : null,
+
+    lotSize: filters.LOT_SIZE
+      ? {
+          minQty: filters.LOT_SIZE.minQty,
+          maxQty: filters.LOT_SIZE.maxQty,
+          stepSize: filters.LOT_SIZE.stepSize,
+        }
+      : null,
+
+    minNotional: filters.MIN_NOTIONAL?.minNotional
+      ?? filters.NOTIONAL?.minNotional
+      ?? null,
+  };
+}
 }
 
 export default BinanceAdapter;

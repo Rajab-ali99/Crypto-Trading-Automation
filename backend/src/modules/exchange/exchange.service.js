@@ -343,3 +343,54 @@ export const disconnectExchange = async (
 
   return true;
 };
+
+
+export const getExchangeAdapterForUser = async (
+  userId,
+  exchangeAccountId
+) => {
+  if (!userId) {
+    throw new ApiError(401, "Unauthorized");
+  }
+
+  const exchangeAccount = await prisma.exchangeAccount.findFirst({
+    where: {
+      id: exchangeAccountId,
+      userId,
+    },
+  });
+
+  if (!exchangeAccount) {
+    throw new ApiError(
+      404,
+      "Exchange account not found"
+    );
+  }
+
+  if (exchangeAccount.status !== "CONNECTED") {
+    throw new ApiError(
+      400,
+      "Exchange account is not connected"
+    );
+  }
+
+  const apiKey = decrypt(
+    exchangeAccount.apiKeyEncrypted
+  );
+
+  const apiSecret = decrypt(
+    exchangeAccount.apiSecretEncrypted
+  );
+
+  const adapter = createExchangeAdapter({
+    exchange: exchangeAccount.exchange,
+    apiKey,
+    apiSecret,
+    isTestnet: exchangeAccount.isTestnet,
+  });
+
+  return {
+    adapter,
+    exchangeAccount,
+  };
+};

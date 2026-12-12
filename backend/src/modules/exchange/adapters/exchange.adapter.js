@@ -1,4 +1,5 @@
 
+
 class ExchangeAdapter {
   async validateCredentials() {
     throw new Error("validateCredentials() must be implemented");
@@ -15,6 +16,29 @@ class ExchangeAdapter {
   async getSymbols() {
     throw new Error("getSymbols() must be implemented");
   }
+
+
+  // Order execution methods
+
+  async placeOrder(orderParams) {
+    throw new Error("placeOrder() must be implemented");
+  }
+
+  async getOrder(orderParams) {
+    throw new Error("getOrder() must be implemented");
+  }
+
+  async cancelOrder(orderParams) {
+    throw new Error("cancelOrder() must be implemented");
+  }
+
+  async getOpenOrders(orderParams = {}) {
+    throw new Error("getOpenOrders() must be implemented");
+  }
+
+  async getSymbolInfo(symbol) {
+  throw new Error("getSymbolInfo() must be implemented");
+}
 }
 
 export default ExchangeAdapter;
