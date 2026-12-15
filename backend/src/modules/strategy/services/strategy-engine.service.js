@@ -2,7 +2,7 @@
 import prisma from "../../../config/database.js";
 import marketDataService from "../../market-data/market-data.service.js";
 import { calculateLevels } from "./strategy-calculator.js";
-import { submitEntryOrder } from "../order/order.service.js";
+import { submitEntryOrder } from "../../order/order.service.js";
 class StrategyEngineService {
   constructor() {
     // One shared market stream per symbol.
