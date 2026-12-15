@@ -6,6 +6,25 @@ import {
   createStrategySchema,
   updateStrategySchema
 } from "./strategy.validation.js";
+const getConnectedTestnetAccount = async (userId) => {
+  const exchangeAccount = await prisma.exchangeAccount.findFirst({
+    where: {
+      userId,
+      exchange: "BINANCE",
+      isTestnet: true,
+      status: "CONNECTED",
+    },
+  });
+
+  if (!exchangeAccount) {
+    throw new ApiError(
+      400,
+      "Please connect your Binance Spot Testnet account before creating or starting a strategy."
+    );
+  }
+
+  return exchangeAccount;
+};
 
 const validateCompleteStrategy = (strategyData) => {
   const config = { ...strategyData };
@@ -47,9 +66,7 @@ export const createStrategy = async (userId, data) => {
     throw new ApiError(401, "Unauthorized");
   }
 
-  // Validate user-controlled strategy data
-  const validatedData =
-    createStrategySchema.safeParse(data);
+  const validatedData = createStrategySchema.safeParse(data);
 
   if (!validatedData.success) {
     throw new ApiError(
@@ -59,17 +76,17 @@ export const createStrategy = async (userId, data) => {
     );
   }
 
-  // Create strategy in the database
+  // Automatically associate the connected Binance Testnet account.
+  const exchangeAccount = await getConnectedTestnetAccount(userId);
+
   const strategy = await prisma.tradingStrategy.create({
     data: {
       userId,
+      exchangeAccountId: exchangeAccount.id,
 
       ...validatedData.data,
 
-      // New strategies must not start automatically
       status: "STOPPED",
-
-      // Both triggers wait until the strategy is started
       upperTriggerStatus: "WAITING",
       lowerTriggerStatus: "WAITING",
     },
@@ -246,6 +263,39 @@ export const startStrategy = async (userId, strategyId) => {
   if (!strategy) {
     throw new ApiError(404, "Strategy not found");
   }
+  // Resolve the strategy's connected exchange account.
+  let exchangeAccountId = strategy.exchangeAccountId;
+
+  if (exchangeAccountId) {
+    const exchangeAccount = await prisma.exchangeAccount.findFirst({
+      where: {
+        id: exchangeAccountId,
+        userId,
+        exchange: "BINANCE",
+        isTestnet: true,
+        status: "CONNECTED",
+      },
+    });
+
+    if (!exchangeAccount) {
+      throw new ApiError(
+        400,
+        "The strategy's Binance Testnet account is disconnected. Reconnect it before starting."
+      );
+    }
+  } else {
+    // Associate existing strategies created before this migration.
+    const exchangeAccount = await getConnectedTestnetAccount(userId);
+
+    exchangeAccountId = exchangeAccount.id;
+
+    await prisma.tradingStrategy.update({
+      where: { id: strategyId },
+      data: { exchangeAccountId },
+    });
+  }
+
+  strategy.exchangeAccountId = exchangeAccountId;
 
   if (strategy.status !== "STOPPED" && strategy.status !== "PAUSED") {
     throw new ApiError(

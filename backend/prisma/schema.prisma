@@ -81,10 +81,10 @@ model ExchangeAccount {
   userId String
   user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
 
-  exchange Exchange
-
-  apiKeyEncrypted    String @db.Text
-  apiSecretEncrypted String @db.Text
+  exchange           Exchange
+  tradingStrategies  TradingStrategy[]
+  apiKeyEncrypted    String            @db.Text
+  apiSecretEncrypted String            @db.Text
 
   status ExchangeAccountStatus @default(CONNECTED)
 
@@ -116,8 +116,9 @@ model TradingStrategy {
   id     String @id @default(cuid())
   userId String
 
-  name   String
-  symbol String
+  exchangeAccountId String?
+  name              String
+  symbol            String
 
   referencePrice       Decimal  @db.Decimal(30, 12)
   activeReferencePrice Decimal? @db.Decimal(30, 12)
@@ -164,7 +165,8 @@ model TradingStrategy {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user            User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  exchangeAccount ExchangeAccount? @relation(fields: [exchangeAccountId], references: [id], onDelete: Restrict)
 
   @@index([userId])
   @@index([symbol, status])
