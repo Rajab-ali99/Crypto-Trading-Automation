@@ -37,7 +37,23 @@ class ExchangeAdapter {
   }
 
   async getSymbolInfo(symbol) {
-  throw new Error("getSymbolInfo() must be implemented");
+    throw new Error("getSymbolInfo() must be implemented");
+  }
+
+  async placeOcoOrder(orderParams) {
+    throw new Error("placeOcoOrder() must be implemented");
+  }
+
+  async getOcoOrder(orderParams) {
+    throw new Error("getOcoOrder() must be implemented");
+  }
+
+  async cancelOcoOrder(orderParams) {
+    throw new Error("cancelOcoOrder() must be implemented");
+  }
+
+  async getTickerPrice(symbol) {
+    throw new Error("getTickerPrice() must be implemented");
 }
 }
 

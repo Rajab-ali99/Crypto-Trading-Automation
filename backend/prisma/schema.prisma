@@ -236,8 +236,10 @@ model Order {
   status            ExchangeOrderStatus @default(PENDING)
 
   // Exchange identifiers
-  clientOrderId   String  @unique
-  exchangeOrderId String?
+  clientOrderId       String  @unique
+  exchangeOrderId     String?
+  exchangeOrderListId String?
+  clientOrderListId   String?
 
   // Price and quantity
   price     Decimal? @db.Decimal(30, 12)
@@ -261,6 +263,7 @@ model Order {
   @@index([strategyId, role])
   @@index([strategyLevelId, role])
   @@index([exchangeAccountId, status])
+  @@index([exchangeAccountId, exchangeOrderListId])
 }
 
 enum OrderRole {
@@ -272,6 +275,7 @@ enum OrderRole {
 enum ExchangeOrderType {
   LIMIT
   MARKET
+  LIMIT_MAKER
   STOP_LOSS_LIMIT
   TAKE_PROFIT_LIMIT
 }

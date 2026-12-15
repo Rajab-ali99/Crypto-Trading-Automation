@@ -2,18 +2,18 @@
 import prisma from "../../../config/database.js";
 import marketDataService from "../../market-data/market-data.service.js";
 import { calculateLevels } from "./strategy-calculator.js";
-
+import { submitEntryOrder } from "../order/order.service.js";
 class StrategyEngineService {
- constructor() {
-  // One shared market stream per symbol.
-  this.streams = new Map();
+  constructor() {
+    // One shared market stream per symbol.
+    this.streams = new Map();
 
-  // Find a strategy's symbol when stopping it.
-  this.strategyIndex = new Map();
+    // Find a strategy's symbol when stopping it.
+    this.strategyIndex = new Map();
 
-  // Frontend and other services can subscribe to price updates.
-  this.priceSubscribers = new Set();
-}
+    // Frontend and other services can subscribe to price updates.
+    this.priceSubscribers = new Set();
+  }
 
   async initialize() {
     const runningStrategies = await prisma.tradingStrategy.findMany({
@@ -97,52 +97,52 @@ class StrategyEngineService {
   }
 
   subscribeToPrices(callback) {
-  this.priceSubscribers.add(callback);
+    this.priceSubscribers.add(callback);
 
-  // Return unsubscribe function.
-  return () => {
-    this.priceSubscribers.delete(callback);
-  };
-}
-
-getLatestPrices() {
-  const prices = [];
-
-  for (const symbol of this.streams.keys()) {
-    const latestPrice = marketDataService.getLatestPrice(
-      symbol,
-      true
-    );
-
-    if (latestPrice) {
-      prices.push(latestPrice);
-    }
+    // Return unsubscribe function.
+    return () => {
+      this.priceSubscribers.delete(callback);
+    };
   }
 
-  return prices;
-}
+  getLatestPrices() {
+    const prices = [];
+
+    for (const symbol of this.streams.keys()) {
+      const latestPrice = marketDataService.getLatestPrice(
+        symbol,
+        true
+      );
+
+      if (latestPrice) {
+        prices.push(latestPrice);
+      }
+    }
+
+    return prices;
+  }
 
   async handlePrice(symbol, priceData) {
-  const stream = this.streams.get(symbol);
+    const stream = this.streams.get(symbol);
 
-  if (!stream) return;
+    if (!stream) return;
 
-  // Broadcast price to registered subscribers.
-  for (const subscriber of this.priceSubscribers) {
-    try {
-      subscriber(priceData);
-    } catch (error) {
-      console.error("Price subscriber error:", error);
+    // Broadcast price to registered subscribers.
+    for (const subscriber of this.priceSubscribers) {
+      try {
+        subscriber(priceData);
+      } catch (error) {
+        console.error("Price subscriber error:", error);
+      }
+    }
+
+    // Continue evaluating trading strategies.
+    const strategies = [...stream.strategies.values()];
+
+    for (const strategy of strategies) {
+      await this.evaluateStrategy(strategy, priceData.price);
     }
   }
-
-  // Continue evaluating trading strategies.
-  const strategies = [...stream.strategies.values()];
-
-  for (const strategy of strategies) {
-    await this.evaluateStrategy(strategy, priceData.price);
-  }
-}
 
   async evaluateStrategy(strategy, currentPrice) {
     if (strategy.status !== "RUNNING") return;
@@ -164,10 +164,10 @@ getLatestPrices() {
     }
   }
 
+
   async activateTrigger(strategy, triggerType) {
     const isUpper = triggerType === "UPPER";
 
-    // Automatically determine strategy direction.
     const direction = isUpper ? "LONG" : "SHORT";
 
     const triggerPrice = Number(
@@ -190,7 +190,6 @@ getLatestPrices() {
       isUpper ? strategy.upperCapital : strategy.lowerCapital
     );
 
-    // TP and SL configuration for the selected ladder.
     const takeProfitMode = isUpper
       ? strategy.upperTakeProfitMode
       : strategy.lowerTakeProfitMode;
@@ -211,10 +210,8 @@ getLatestPrices() {
         : strategy.lowerStopLossValue
     );
 
-    // Capture execution cycle for this activation attempt.
     const executionCycle = strategy.executionCycle;
 
-    // Generate entry, TP, and SL prices.
     const levels = calculateLevels({
       triggerPrice,
       orderCount,
@@ -227,7 +224,6 @@ getLatestPrices() {
       stopLossValue,
     });
 
-    // Divide the configured capital equally among levels.
     const amountPerLevel = capital / orderCount;
 
     const statusField = isUpper
@@ -242,7 +238,7 @@ getLatestPrices() {
       ? "upperActivatedAt"
       : "lowerActivatedAt";
 
-    // Atomically activate trigger and save all generated levels.
+    // Atomically activate the trigger and save its levels.
     const activated = await prisma.$transaction(async (tx) => {
       const result = await tx.tradingStrategy.updateMany({
         where: {
@@ -287,7 +283,56 @@ getLatestPrices() {
     console.log(
       `${triggerType} (${direction}) trigger activated for ${strategy.symbol}. Cycle ${executionCycle}. ${levels.length} levels saved.`
     );
+
+    // An exchange account is required to submit entry orders.
+    if (!strategy.exchangeAccountId) {
+      console.error(
+        `Cannot submit ${triggerType} entry orders for strategy ${strategy.id}: no exchange account configured.`
+      );
+      return;
+    }
+
+    // Fetch the persisted levels so we have their database IDs.
+    const savedLevels = await prisma.strategyLevel.findMany({
+      where: {
+        strategyId: strategy.id,
+        executionCycle,
+        side: levels[0].side,
+      },
+      orderBy: {
+        levelNumber: "asc",
+      },
+    });
+
+    if (savedLevels.length !== levels.length) {
+      console.error(
+        `Expected ${levels.length} levels but found ${savedLevels.length} for strategy ${strategy.id}, cycle ${executionCycle}.`
+      );
+      return;
+    }
+
+    // Submit each saved level as an independent entry order.
+    for (const level of savedLevels) {
+      try {
+        const order = await submitEntryOrder({
+          userId: strategy.userId,
+          strategyId: strategy.id,
+          strategyLevelId: level.id,
+          exchangeAccountId: strategy.exchangeAccountId,
+        });
+
+        console.log(
+          `Entry order submitted: strategy=${strategy.id}, level=${level.levelNumber}, order=${order.id}, status=${order.status}`
+        );
+      } catch (error) {
+        console.error(
+          `Entry submission failed: strategy=${strategy.id}, level=${level.levelNumber}:`,
+          error.message
+        );
+      }
+    }
   }
+
 }
 
 const strategyEngineService = new StrategyEngineService();

@@ -4,7 +4,7 @@ import app from "./app.js";
 import { connectDB } from "./config/database.js";
 
 import { createServer } from "http";
-
+import { startOrderMonitor } from "./workers/order-monitor.worker.js";
 import strategyEngineService from "./modules/strategy/services/strategy-engine.service.js";
 import initializeMarketDataWebSocket from "./modules/market-data/market-data.websocket.js";
 
@@ -15,6 +15,7 @@ const startServer = async () => {
     await connectDB();
 
     await strategyEngineService.initialize();
+    startOrderMonitor();
 
     // Create HTTP server using Express.
     const httpServer = createServer(app);

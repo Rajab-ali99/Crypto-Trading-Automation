@@ -107,53 +107,80 @@ class BinanceAdapter extends ExchangeAdapter {
   }
   // Retrieve trading rules for a specific symbol
   async getSymbolInfo(symbol) {
-  if (!symbol) {
-    throw new Error("Symbol is required");
-  }
+    if (!symbol) {
+      throw new Error("Symbol is required");
+    }
 
-  const response = await this.client.restAPI.exchangeInfo({
-    symbol: symbol.toUpperCase(),
-  });
+    const response = await this.client.restAPI.exchangeInfo({
+      symbol: symbol.toUpperCase(),
+    });
 
-  const data = await response.data();
+    const data = await response.data();
 
-  const symbolInfo = data.symbols?.[0];
+    const symbolInfo = data.symbols?.[0];
 
-  if (!symbolInfo) {
-    throw new Error(`Trading rules not found for ${symbol}`);
-  }
+    if (!symbolInfo) {
+      throw new Error(`Trading rules not found for ${symbol}`);
+    }
 
-  const filters = symbolInfo.filters.reduce((result, filter) => {
-    result[filter.filterType] = filter;
-    return result;
-  }, {});
+    const filters = symbolInfo.filters.reduce((result, filter) => {
+      result[filter.filterType] = filter;
+      return result;
+    }, {});
 
-  return {
-    symbol: symbolInfo.symbol,
-    status: symbolInfo.status,
-    baseAsset: symbolInfo.baseAsset,
-    quoteAsset: symbolInfo.quoteAsset,
+    return {
+      symbol: symbolInfo.symbol,
+      status: symbolInfo.status,
+      baseAsset: symbolInfo.baseAsset,
+      quoteAsset: symbolInfo.quoteAsset,
 
-    priceFilter: filters.PRICE_FILTER
-      ? {
+      priceFilter: filters.PRICE_FILTER
+        ? {
           minPrice: filters.PRICE_FILTER.minPrice,
           maxPrice: filters.PRICE_FILTER.maxPrice,
           tickSize: filters.PRICE_FILTER.tickSize,
         }
-      : null,
+        : null,
 
-    lotSize: filters.LOT_SIZE
-      ? {
+      lotSize: filters.LOT_SIZE
+        ? {
           minQty: filters.LOT_SIZE.minQty,
           maxQty: filters.LOT_SIZE.maxQty,
           stepSize: filters.LOT_SIZE.stepSize,
         }
-      : null,
+        : null,
 
-    minNotional: filters.MIN_NOTIONAL?.minNotional
-      ?? filters.NOTIONAL?.minNotional
-      ?? null,
-  };
+      minNotional: filters.MIN_NOTIONAL?.minNotional
+        ?? filters.NOTIONAL?.minNotional
+        ?? null,
+    };
+  }
+
+  async placeOcoOrder(orderParams) {
+    const response = await this.client.restAPI.orderListOco(orderParams);
+    return response.data();
+  }
+
+  async getOcoOrder(orderParams) {
+    const response = await this.client.restAPI.getOrderList(orderParams);
+    return response.data();
+  }
+
+  async cancelOcoOrder(orderParams) {
+    const response = await this.client.restAPI.deleteOrderList(orderParams);
+    return response.data();
+  }
+
+  async getTickerPrice(symbol) {
+    if (!symbol) {
+        throw new Error("Symbol is required");
+    }
+
+    const response = await this.client.restAPI.tickerPrice({
+        symbol: symbol.toUpperCase(),
+    });
+
+    return response.data();
 }
 }
 
