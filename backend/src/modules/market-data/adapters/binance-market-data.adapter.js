@@ -45,9 +45,7 @@ class BinanceMarketDataAdapter {
             return;
           }
 
-          console.log(
-            `Live Market Price: ${trade.s} = ${trade.p}`
-          );
+         
 
           onPrice({
             symbol: trade.s,

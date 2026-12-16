@@ -27,7 +27,13 @@ const runJob = async (jobName, jobFunction) => {
     try {
         const result = await jobFunction();
 
-        console.log(`${jobName} completed:`, result);
+        const hasActivity = Object.values(result || {}).some(
+            (value) => typeof value === "number" && value > 0
+        );
+
+        if (hasActivity) {
+            console.log(`${jobName} completed:`, result);
+        }
     } catch (error) {
         console.error(`${jobName} error:`, error.message);
     } finally {

@@ -19,28 +19,28 @@ import {
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 
-const calculateRiskPrice = (entry,orderPrice, mode, value, direction, type) => {
+const calculateRiskPrice = (entry, mode, value, direction, type) => {
   const price = Number(entry);
   const amount = Number(value);
-  const order = Number(orderPrice);
+  
 
   if (!Number.isFinite(price) || !Number.isFinite(amount) || amount <= 0) {
     return 0;
   }
 
   const adjustment =
-    mode === "PERCENTAGE" ? order * (amount / 100) : amount;
+    mode === "PERCENTAGE" ? price * (amount / 100) : amount;
 
   let result;
 
   if (type === "TP") {
     result = direction === "LONG"
-      ?  adjustment
-      :  adjustment;
+      ? price + adjustment
+      : price - adjustment;
   } else {
     result = direction === "LONG"
-      ?  adjustment
-      : adjustment;
+      ? price - adjustment
+      : price + adjustment;
   }
 
   return result > 0 ? Number(result.toFixed(12)) : 0;
@@ -227,10 +227,8 @@ export default function CreateStrategyModal({
 
       for (let i = 1; i <= count; i++) {
         const entryPrice = Number(currentPrice.toFixed(12));
-        const orderPrice = Number(orderCapital.toFixed(12))
         const takeProfitPrice = calculateRiskPrice(
           entryPrice,
-          orderPrice,
           config.takeProfitMode,
           config.takeProfitValue,
           direction,
@@ -239,7 +237,6 @@ export default function CreateStrategyModal({
 
         const stopLossPrice = calculateRiskPrice(
           entryPrice,
-          orderPrice,
           config.stopLossMode,
           config.stopLossValue,
           direction,
