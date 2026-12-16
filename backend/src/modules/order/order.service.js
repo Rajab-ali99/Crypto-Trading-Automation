@@ -179,6 +179,7 @@ export const getValidatedSymbolInfo = async ({
 };
 
 // Validate and calculate TP/SL prices for a Binance OCO exit.
+
 export const calculateOcoExitPrices = ({
     entrySide,
     takeProfitPrice,
@@ -212,29 +213,26 @@ export const calculateOcoExitPrices = ({
         throw new ApiError(400, "Invalid OCO price values");
     }
 
-    // All submitted prices must follow Binance's tick size.
-    for (const [name, price] of [
-        ["Take Profit", takeProfit],
-        ["Stop Loss", stopLoss],
-    ]) {
-        if (!price.div(tickSize).isInteger()) {
-            throw new ApiError(
-                400,
-                `${name} price must follow tick size ${tickSize.toString()}`
-            );
-        }
-    }
+    // Round prices to the nearest valid Binance tick.
+    const roundToTick = (price) =>
+        price
+            .div(tickSize)
+            .toDecimalPlaces(0, Decimal.ROUND_HALF_UP)
+            .mul(tickSize);
+
+    const roundedTakeProfit = roundToTick(takeProfit);
+    const roundedStopLoss = roundToTick(stopLoss);
 
     // BUY entry means SELL exits.
     if (entrySide === "BUY") {
-        if (!takeProfit.gt(market)) {
+        if (!roundedTakeProfit.gt(market)) {
             throw new ApiError(
                 400,
                 "SELL exit Take Profit must be above the current market price"
             );
         }
 
-        if (!stopLoss.lt(market)) {
+        if (!roundedStopLoss.lt(market)) {
             throw new ApiError(
                 400,
                 "SELL exit Stop Loss must be below the current market price"
@@ -244,14 +242,14 @@ export const calculateOcoExitPrices = ({
 
     // SELL entry means BUY exits.
     if (entrySide === "SELL") {
-        if (!takeProfit.lt(market)) {
+        if (!roundedTakeProfit.lt(market)) {
             throw new ApiError(
                 400,
                 "BUY exit Take Profit must be below the current market price"
             );
         }
 
-        if (!stopLoss.gt(market)) {
+        if (!roundedStopLoss.gt(market)) {
             throw new ApiError(
                 400,
                 "BUY exit Stop Loss must be above the current market price"
@@ -259,11 +257,11 @@ export const calculateOcoExitPrices = ({
         }
     }
 
-    // Move the stop-limit price one tick toward execution.
+    // Move stop-limit price one tick toward execution.
     const stopLimitPrice =
         entrySide === "BUY"
-            ? stopLoss.minus(tickSize)
-            : stopLoss.plus(tickSize);
+            ? roundedStopLoss.minus(tickSize)
+            : roundedStopLoss.plus(tickSize);
 
     if (stopLimitPrice.lte(0)) {
         throw new ApiError(
@@ -275,14 +273,15 @@ export const calculateOcoExitPrices = ({
     return {
         exitSide: entrySide === "BUY" ? "SELL" : "BUY",
 
-        takeProfitPrice: takeProfit.toFixed(),
-        stopLossPrice: stopLoss.toFixed(),
+        takeProfitPrice: roundedTakeProfit.toFixed(),
+        stopLossPrice: roundedStopLoss.toFixed(),
         stopLimitPrice: stopLimitPrice.toFixed(),
 
         marketPrice: market.toFixed(),
         tickSize: tickSize.toFixed(),
     };
 };
+
 
 // Calculate a safe OCO quantity using the confirmed entry fill
 // and the exchange's available free balance.
