@@ -9,27 +9,27 @@ import {
 import { classifyBinanceError } from "../exchange/adapters/binance-error.util.js";
 
 const markOcoPairUnknown = async (ocoOrders) => {
-    const pendingOrders = ocoOrders.filter(
-        (order) => order.status === "PENDING"
+    const eligibleOrders = ocoOrders.filter(
+        (order) => ["PENDING", "UNKNOWN"].includes(order.status)
     );
 
-    if (pendingOrders.length === 0) {
+    if (eligibleOrders.length === 0) {
         return;
     }
 
-    await prisma.$transaction(
-        pendingOrders.map((order) =>
-            prisma.order.updateMany({
-                where: {
-                    id: order.id,
-                    status: "PENDING",
-                },
-                data: {
-                    status: "UNKNOWN",
-                },
-            })
-        )
-    );
+    await prisma.order.updateMany({
+        where: {
+            id: {
+                in: eligibleOrders.map((order) => order.id),
+            },
+            status: {
+                in: ["PENDING", "UNKNOWN"],
+            },
+        },
+        data: {
+            status: "UNKNOWN",
+        },
+    });
 };
 // Prepare and validate an entry order's execution context.
 // This function does NOT submit an order to Binance.
@@ -180,6 +180,7 @@ export const getValidatedSymbolInfo = async ({
 
 // Validate and calculate TP/SL prices for a Binance OCO exit.
 
+
 export const calculateOcoExitPrices = ({
     entrySide,
     takeProfitPrice,
@@ -213,7 +214,7 @@ export const calculateOcoExitPrices = ({
         throw new ApiError(400, "Invalid OCO price values");
     }
 
-    // Round prices to the nearest valid Binance tick.
+    // Round trigger prices to Binance's valid tick size.
     const roundToTick = (price) =>
         price
             .div(tickSize)
@@ -223,7 +224,7 @@ export const calculateOcoExitPrices = ({
     const roundedTakeProfit = roundToTick(takeProfit);
     const roundedStopLoss = roundToTick(stopLoss);
 
-    // BUY entry means SELL exits.
+    // BUY entry -> SELL exits.
     if (entrySide === "BUY") {
         if (!roundedTakeProfit.gt(market)) {
             throw new ApiError(
@@ -240,7 +241,7 @@ export const calculateOcoExitPrices = ({
         }
     }
 
-    // SELL entry means BUY exits.
+    // SELL entry -> BUY exits.
     if (entrySide === "SELL") {
         if (!roundedTakeProfit.lt(market)) {
             throw new ApiError(
@@ -257,30 +258,17 @@ export const calculateOcoExitPrices = ({
         }
     }
 
-    // Move stop-limit price one tick toward execution.
-    const stopLimitPrice =
-        entrySide === "BUY"
-            ? roundedStopLoss.minus(tickSize)
-            : roundedStopLoss.plus(tickSize);
-
-    if (stopLimitPrice.lte(0)) {
-        throw new ApiError(
-            400,
-            "Calculated stop-limit price must be greater than zero"
-        );
-    }
-
     return {
         exitSide: entrySide === "BUY" ? "SELL" : "BUY",
 
         takeProfitPrice: roundedTakeProfit.toFixed(),
         stopLossPrice: roundedStopLoss.toFixed(),
-        stopLimitPrice: stopLimitPrice.toFixed(),
 
         marketPrice: market.toFixed(),
         tickSize: tickSize.toFixed(),
     };
 };
+
 
 
 // Calculate a safe OCO quantity using the confirmed entry fill
@@ -408,20 +396,15 @@ export const calculateOcoExitQuantity = async ({
     } else {
         // SELL entry -> BUY OCO.
         // Ensure enough quote currency for the more expensive leg.
-        const takeProfitPrice = new Decimal(
-            ocoPrices.takeProfitPrice
+        const marketPrice = new Decimal(ocoPrices.marketPrice);
+        const stopLossPrice = new Decimal(ocoPrices.stopLossPrice);
+
+        const highestEstimatedBuyPrice = Decimal.max(
+            marketPrice,
+            stopLossPrice
         );
 
-        const stopLimitPrice = new Decimal(
-            ocoPrices.stopLimitPrice
-        );
-
-        const highestBuyPrice = Decimal.max(
-            takeProfitPrice,
-            stopLimitPrice
-        );
-
-        requiredBalance = quantity.mul(highestBuyPrice);
+        requiredBalance = quantity.mul(highestEstimatedBuyPrice);
     }
 
     if (availableBalance.lt(requiredBalance)) {
@@ -442,7 +425,7 @@ export const calculateOcoExitQuantity = async ({
         );
 
         const stopLossNotional = quantity.mul(
-            new Decimal(ocoPrices.stopLimitPrice)
+            new Decimal(ocoPrices.stopLossPrice)
         );
 
         if (
@@ -657,26 +640,22 @@ export const prepareOcoExitOrder = async ({
         // Above market: Take Profit.
         // Below market: Stop Loss.
         Object.assign(ocoRequest, {
-            aboveType: "LIMIT_MAKER",
-            abovePrice: ocoPrices.takeProfitPrice,
+            aboveType: "TAKE_PROFIT",
+            aboveStopPrice: ocoPrices.takeProfitPrice,
 
-            belowType: "STOP_LOSS_LIMIT",
+            belowType: "STOP_LOSS",
             belowStopPrice: ocoPrices.stopLossPrice,
-            belowPrice: ocoPrices.stopLimitPrice,
-            belowTimeInForce: "GTC",
         });
     } else {
         // SELL entry -> BUY exits.
         // Above market: Stop Loss.
         // Below market: Take Profit.
         Object.assign(ocoRequest, {
-            aboveType: "STOP_LOSS_LIMIT",
+            aboveType: "STOP_LOSS",
             aboveStopPrice: ocoPrices.stopLossPrice,
-            abovePrice: ocoPrices.stopLimitPrice,
-            aboveTimeInForce: "GTC",
 
-            belowType: "LIMIT_MAKER",
-            belowPrice: ocoPrices.takeProfitPrice,
+            belowType: "TAKE_PROFIT",
+            belowStopPrice: ocoPrices.takeProfitPrice,
         });
     }
 
@@ -701,7 +680,6 @@ export const prepareOcoExitOrder = async ({
 
         takeProfitPrice: ocoPrices.takeProfitPrice,
         stopLossPrice: ocoPrices.stopLossPrice,
-        stopLimitPrice: ocoPrices.stopLimitPrice,
 
         clientOrderListId,
         aboveClientOrderId,
@@ -844,7 +822,7 @@ const getOcoLegOrderDetails = async ({
     aboveClientOrderId,
     belowClientOrderId,
 }) => {
-    const [aboveOrder, belowOrder] = await Promise.all([
+    const results = await Promise.allSettled([
         adapter.getOrder({
             symbol,
             origClientOrderId: aboveClientOrderId,
@@ -856,9 +834,22 @@ const getOcoLegOrderDetails = async ({
         }),
     ]);
 
+    const aboveResult = results[0];
+    const belowResult = results[1];
+
+    if (
+        aboveResult.status === "rejected" ||
+        belowResult.status === "rejected"
+    ) {
+        throw new ApiError(
+            503,
+            "Unable to retrieve both OCO legs from Binance."
+        );
+    }
+
     return {
-        aboveOrder,
-        belowOrder,
+        aboveOrder: aboveResult.value,
+        belowOrder: belowResult.value,
     };
 };
 

@@ -277,9 +277,15 @@ enum OrderRole {
 enum ExchangeOrderType {
   LIMIT
   MARKET
+
+  // Existing order types - retained for historical records
   LIMIT_MAKER
   STOP_LOSS_LIMIT
   TAKE_PROFIT_LIMIT
+
+  // New OCO market-triggered exit types
+  STOP_LOSS
+  TAKE_PROFIT
 }
 
 enum ExchangeOrderStatus {
