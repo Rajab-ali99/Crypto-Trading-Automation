@@ -1331,6 +1331,68 @@ export const prepareEntryOrder = async ({
         executionCycle: strategy.executionCycle,
     };
 };
+const createOcoForEntryIfMissing = async (entryOrder) => {
+    const eligibleEntryStatuses = [
+        "FILLED",
+        "CANCELED",
+        "EXPIRED",
+        "REJECTED",
+    ];
+
+    if (
+        entryOrder.role !== "ENTRY" ||
+        !eligibleEntryStatuses.includes(entryOrder.status) ||
+        Number(entryOrder.executedQuantity) <= 0
+    ) {
+        return null;
+    }
+
+    const findExistingExits = () =>
+        prisma.order.findMany({
+            where: {
+                strategyLevelId: entryOrder.strategyLevelId,
+                executionCycle: entryOrder.executionCycle,
+                role: {
+                    in: ["TAKE_PROFIT", "STOP_LOSS"],
+                },
+            },
+        });
+
+    // Step 1: Check for existing exit records.
+    const existingExits = await findExistingExits();
+
+    if (existingExits.length === 2) {
+        return existingExits;
+    }
+
+    // A single record indicates an inconsistent pair.
+    // Do not create another OCO automatically.
+    if (existingExits.length === 1) {
+        throw new ApiError(
+            409,
+            "Incomplete OCO records found. Manual reconciliation is required."
+        );
+    }
+
+    // Step 2: Attempt OCO creation.
+    try {
+        return await createAndSubmitOcoForEntry({
+            userId: entryOrder.userId,
+            entryOrderId: entryOrder.id,
+        });
+    } catch (error) {
+        // Step 3: Another worker may have created the records first.
+        if (error.code === "P2002") {
+            const concurrentExits = await findExistingExits();
+
+            if (concurrentExits.length === 2) {
+                return concurrentExits;
+            }
+        }
+
+        throw error;
+    }
+};
 
 export const submitEntryOrder = async ({
     userId,
@@ -1541,68 +1603,6 @@ export const submitEntryOrder = async ({
     }
 
     return updatedOrder;
-};
-const createOcoForEntryIfMissing = async (entryOrder) => {
-    const eligibleEntryStatuses = [
-        "FILLED",
-        "CANCELED",
-        "EXPIRED",
-        "REJECTED",
-    ];
-
-    if (
-        entryOrder.role !== "ENTRY" ||
-        !eligibleEntryStatuses.includes(entryOrder.status) ||
-        Number(entryOrder.executedQuantity) <= 0
-    ) {
-        return null;
-    }
-
-    const findExistingExits = () =>
-        prisma.order.findMany({
-            where: {
-                strategyLevelId: entryOrder.strategyLevelId,
-                executionCycle: entryOrder.executionCycle,
-                role: {
-                    in: ["TAKE_PROFIT", "STOP_LOSS"],
-                },
-            },
-        });
-
-    // Step 1: Check for existing exit records.
-    const existingExits = await findExistingExits();
-
-    if (existingExits.length === 2) {
-        return existingExits;
-    }
-
-    // A single record indicates an inconsistent pair.
-    // Do not create another OCO automatically.
-    if (existingExits.length === 1) {
-        throw new ApiError(
-            409,
-            "Incomplete OCO records found. Manual reconciliation is required."
-        );
-    }
-
-    // Step 2: Attempt OCO creation.
-    try {
-        return await createAndSubmitOcoForEntry({
-            userId: entryOrder.userId,
-            entryOrderId: entryOrder.id,
-        });
-    } catch (error) {
-        // Step 3: Another worker may have created the records first.
-        if (error.code === "P2002") {
-            const concurrentExits = await findExistingExits();
-
-            if (concurrentExits.length === 2) {
-                return concurrentExits;
-            }
-        }
-
-        throw error;
-    }
 };
 
 
