@@ -1712,6 +1712,7 @@ const statusMap = {
     CANCELED: "CANCELED",
     REJECTED: "REJECTED",
     EXPIRED: "EXPIRED",
+    EXPIRED_IN_MATCH: "EXPIRED",
 };
 
 
