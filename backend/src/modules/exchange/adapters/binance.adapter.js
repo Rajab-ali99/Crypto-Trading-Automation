@@ -173,15 +173,15 @@ class BinanceAdapter extends ExchangeAdapter {
 
   async getTickerPrice(symbol) {
     if (!symbol) {
-        throw new Error("Symbol is required");
+      throw new Error("Symbol is required");
     }
 
     const response = await this.client.restAPI.tickerPrice({
-        symbol: symbol.toUpperCase(),
+      symbol: symbol.toUpperCase(),
     });
 
     return response.data();
-}
+  }
 }
 
 export default BinanceAdapter;

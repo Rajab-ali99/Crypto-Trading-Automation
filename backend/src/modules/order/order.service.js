@@ -181,6 +181,7 @@ export const getValidatedSymbolInfo = async ({
 // Validate and calculate TP/SL prices for a Binance OCO exit.
 
 
+
 export const calculateOcoExitPrices = ({
     entrySide,
     takeProfitPrice,
@@ -214,7 +215,6 @@ export const calculateOcoExitPrices = ({
         throw new ApiError(400, "Invalid OCO price values");
     }
 
-    // Round trigger prices to Binance's valid tick size.
     const roundToTick = (price) =>
         price
             .div(tickSize)
@@ -224,37 +224,40 @@ export const calculateOcoExitPrices = ({
     const roundedTakeProfit = roundToTick(takeProfit);
     const roundedStopLoss = roundToTick(stopLoss);
 
-    // BUY entry -> SELL exits.
+    // Validate the configured TP/SL relationship.
     if (entrySide === "BUY") {
-        if (!roundedTakeProfit.gt(market)) {
+        if (!roundedTakeProfit.gt(roundedStopLoss)) {
             throw new ApiError(
                 400,
-                "SELL exit Take Profit must be above the current market price"
-            );
-        }
-
-        if (!roundedStopLoss.lt(market)) {
-            throw new ApiError(
-                400,
-                "SELL exit Stop Loss must be below the current market price"
+                "BUY entry Take Profit must be above Stop Loss"
             );
         }
     }
 
-    // SELL entry -> BUY exits.
     if (entrySide === "SELL") {
-        if (!roundedTakeProfit.lt(market)) {
+        if (!roundedTakeProfit.lt(roundedStopLoss)) {
             throw new ApiError(
                 400,
-                "BUY exit Take Profit must be below the current market price"
+                "SELL entry Take Profit must be below Stop Loss"
             );
         }
+    }
 
-        if (!roundedStopLoss.gt(market)) {
-            throw new ApiError(
-                400,
-                "BUY exit Stop Loss must be above the current market price"
-            );
+    let triggeredExit = null;
+
+    if (entrySide === "BUY") {
+        if (market.lte(roundedStopLoss)) {
+            triggeredExit = "STOP_LOSS";
+        } else if (market.gte(roundedTakeProfit)) {
+            triggeredExit = "TAKE_PROFIT";
+        }
+    }
+
+    if (entrySide === "SELL") {
+        if (market.gte(roundedStopLoss)) {
+            triggeredExit = "STOP_LOSS";
+        } else if (market.lte(roundedTakeProfit)) {
+            triggeredExit = "TAKE_PROFIT";
         }
     }
 
@@ -266,8 +269,12 @@ export const calculateOcoExitPrices = ({
 
         marketPrice: market.toFixed(),
         tickSize: tickSize.toFixed(),
+
+        requiresMarketExit: triggeredExit !== null,
+        triggeredExit,
     };
 };
+
 
 
 
@@ -451,20 +458,144 @@ export const calculateOcoExitQuantity = async ({
 };
 
 
+export const calculateMarketExitQuantity = async ({
+    adapter,
+    entrySide,
+    executedQuantity,
+    marketPrice,
+    symbolInfo,
+}) => {
+    if (!adapter || !symbolInfo) {
+        throw new ApiError(400, "Adapter and symbol info are required");
+    }
+
+    if (!["BUY", "SELL"].includes(entrySide)) {
+        throw new ApiError(400, "Invalid entry side");
+    }
+
+    const filledQuantity = new Decimal(executedQuantity);
+    const market = new Decimal(marketPrice);
+
+    if (
+        !filledQuantity.isFinite() ||
+        filledQuantity.lte(0) ||
+        !market.isFinite() ||
+        market.lte(0)
+    ) {
+        throw new ApiError(400, "Invalid market exit quantity or price");
+    }
+
+    const { lotSize } = symbolInfo;
+
+    if (!lotSize?.stepSize || !lotSize?.minQty || !lotSize?.maxQty) {
+        throw new ApiError(400, "Binance LOT_SIZE filter information is incomplete");
+    }
+
+    const stepSize = new Decimal(lotSize.stepSize);
+    const minQty = new Decimal(lotSize.minQty);
+    const maxQty = new Decimal(lotSize.maxQty);
+
+    if (!stepSize.isFinite() || stepSize.lte(0)) {
+        throw new ApiError(400, "Invalid Binance quantity step size");
+    }
+
+    const quantity = filledQuantity
+        .div(stepSize)
+        .floor()
+        .mul(stepSize);
+
+    if (quantity.lte(0)) {
+        throw new ApiError(400, "Exit quantity is below Binance quantity precision");
+    }
+
+    if (!quantity.eq(filledQuantity)) {
+        throw new ApiError(
+            400,
+            "Executed quantity does not match Binance LOT_SIZE precision. Full market exit cannot be guaranteed."
+        );
+    }
+
+    if (quantity.lt(minQty) || quantity.gt(maxQty)) {
+        throw new ApiError(
+            400,
+            `Market exit quantity must be between ${minQty.toString()} and ${maxQty.toString()}`
+        );
+    }
+
+    let balances;
+
+    try {
+        balances = await adapter.getBalances();
+    } catch (error) {
+        throw new ApiError(502, "Unable to fetch balances for market exit validation");
+    }
+
+    const exitSide = entrySide === "BUY" ? "SELL" : "BUY";
+
+    const requiredAsset =
+        exitSide === "SELL"
+            ? symbolInfo.baseAsset
+            : symbolInfo.quoteAsset;
+
+    const assetBalance = balances.find(
+        (balance) => balance.asset === requiredAsset
+    );
+
+    const availableBalance = new Decimal(assetBalance?.free ?? "0");
+
+    const requiredBalance =
+        exitSide === "SELL"
+            ? quantity
+            : quantity.mul(market);
+
+    if (availableBalance.lt(requiredBalance)) {
+        throw new ApiError(
+            400,
+            `Insufficient ${requiredAsset} balance for emergency market exit. Required: ${requiredBalance.toString()}, available: ${availableBalance.toString()}.`
+        );
+    }
+
+    const minNotional = symbolInfo.minNotional;
+    const marketNotional = quantity.mul(market);
+
+    if (
+        minNotional !== null &&
+        minNotional !== undefined &&
+        marketNotional.lt(new Decimal(minNotional))
+    ) {
+        throw new ApiError(
+            400,
+            `Market exit notional is below Binance minimum ${minNotional}`
+        );
+    }
+
+    return {
+        quantity: quantity.toFixed(),
+        filledQuantity: filledQuantity.toFixed(),
+        marketPrice: market.toFixed(),
+        marketNotional: marketNotional.toFixed(),
+        availableBalance: availableBalance.toFixed(),
+        requiredBalance: requiredBalance.toFixed(),
+        requiredAsset,
+        exitSide,
+        balanceCheck: true,
+    };
+};
+
+
 // Prepare a complete Binance OCO request for a confirmed entry fill.
 // This function does NOT submit the OCO order.
+
+
 export const prepareOcoExitOrder = async ({
     userId,
     entryOrderId,
 }) => {
     if (!userId || !entryOrderId) {
-        throw new ApiError(
-            400,
-            "User ID and entry order ID are required"
-        );
+        throw new ApiError(400, "User ID and entry order ID are required");
     }
 
-    // 1. Fetch the entry order and its related strategy/level.
+    // 1. Fetch entry order and related strategy/level.
     const entryOrder = await prisma.order.findFirst({
         where: {
             id: entryOrderId,
@@ -481,7 +612,7 @@ export const prepareOcoExitOrder = async ({
         throw new ApiError(404, "Entry order not found");
     }
 
-    // 2. Only finalized entry orders can receive OCO exits.
+    // 2. Validate entry order status.
     const eligibleEntryStatuses = [
         "FILLED",
         "CANCELED",
@@ -492,14 +623,7 @@ export const prepareOcoExitOrder = async ({
     if (!eligibleEntryStatuses.includes(entryOrder.status)) {
         throw new ApiError(
             400,
-            "Entry order is not in an eligible terminal state for OCO protection"
-        );
-    }
-
-    if (Number(entryOrder.executedQuantity) <= 0) {
-        throw new ApiError(
-            400,
-            "Entry order has no executed quantity to protect"
+            "Entry order is not in an eligible terminal state for exit protection"
         );
     }
 
@@ -510,12 +634,13 @@ export const prepareOcoExitOrder = async ({
     if (!executedQuantity.isFinite() || executedQuantity.lte(0)) {
         throw new ApiError(
             400,
-            "Entry order has no confirmed executed quantity"
+            "Entry order has no confirmed executed quantity to protect"
         );
     }
 
     const level = entryOrder.strategyLevel;
 
+    // 3. Validate configured TP/SL.
     if (
         level.takeProfitPrice === null ||
         level.takeProfitPrice === undefined ||
@@ -548,8 +673,8 @@ export const prepareOcoExitOrder = async ({
         );
     }
 
-    // 3. Prevent duplicate exit-order preparation.
-    const existingExitOrders = await prisma.order.findFirst({
+    // 4. Fetch all existing exit attempts.
+    const existingExitOrders = await prisma.order.findMany({
         where: {
             strategyLevelId: level.id,
             executionCycle: entryOrder.executionCycle,
@@ -557,28 +682,125 @@ export const prepareOcoExitOrder = async ({
                 in: ["TAKE_PROFIT", "STOP_LOSS"],
             },
         },
+        orderBy: {
+            attemptNumber: "asc",
+        },
     });
 
-    if (existingExitOrders) {
+    // 5. Separate previous emergency MARKET attempts.
+    const marketAttempts = existingExitOrders.filter(
+        (order) => order.type === "MARKET"
+    );
+
+    const nonMarketExits = existingExitOrders.filter(
+        (order) => order.type !== "MARKET"
+    );
+
+    // Never submit a competing emergency MARKET order
+    // while normal OCO protection already exists.
+    if (nonMarketExits.length > 0) {
         throw new ApiError(
             409,
-            "OCO exit orders already exist for this strategy level and execution cycle"
+            "Existing OCO exit orders must be reconciled before preparing another exit"
         );
     }
 
-    // 4. Retrieve the user's exchange adapter.
+    // 6. Previous emergency attempts must be terminal.
+    const unresolvedStatuses = [
+        "PENDING",
+        "NEW",
+        "PARTIALLY_FILLED",
+        "UNKNOWN",
+    ];
+
+    const unresolvedAttempt = marketAttempts.find(
+        (order) => unresolvedStatuses.includes(order.status)
+    );
+
+    if (unresolvedAttempt) {
+        throw new ApiError(
+            409,
+            `Emergency MARKET attempt ${unresolvedAttempt.attemptNumber} is still unresolved. Synchronize it before retrying.`
+        );
+    }
+
+    // 7. Calculate total quantity already exited.
+    let totalExitedQuantity = new Decimal(0);
+
+    for (const attempt of marketAttempts) {
+        const attemptExecutedQuantity = new Decimal(
+            attempt.executedQuantity.toString()
+        );
+
+        if (
+            !attemptExecutedQuantity.isFinite() ||
+            attemptExecutedQuantity.lt(0)
+        ) {
+            throw new ApiError(
+                500,
+                "An existing MARKET exit contains invalid execution quantity"
+            );
+        }
+
+        totalExitedQuantity = totalExitedQuantity.plus(
+            attemptExecutedQuantity
+        );
+    }
+
+    // 8. Calculate remaining exposure.
+    const remainingQuantity = executedQuantity.minus(
+        totalExitedQuantity
+    );
+
+    if (remainingQuantity.lt(0)) {
+        throw new ApiError(
+            409,
+            "Total emergency exit executions exceed the original entry execution. Manual reconciliation is required."
+        );
+    }
+
+    if (remainingQuantity.isZero()) {
+        throw new ApiError(
+            409,
+            "The original entry quantity has already been exited"
+        );
+    }
+
+    // 9. Determine the next attempt number.
+    const lastAttemptNumber = marketAttempts.reduce(
+        (maximum, attempt) =>
+            Math.max(maximum, attempt.attemptNumber),
+        0
+    );
+
+    const attemptNumber = lastAttemptNumber + 1;
+
+    // Preserve the original emergency exit reason across retries.
+    const previousTriggeredExit = marketAttempts[0]?.role ?? null;
+
+    if (
+        previousTriggeredExit &&
+        !["TAKE_PROFIT", "STOP_LOSS"].includes(previousTriggeredExit)
+    ) {
+        throw new ApiError(
+            500,
+            "Previous emergency exit has an invalid role"
+        );
+    }
+
+    // 10. Retrieve exchange adapter.
     const { adapter } = await getExchangeAdapterForUser(
         userId,
         entryOrder.exchangeAccountId
     );
 
-    // 5. Get Binance symbol trading rules.
+    // 11. Validate Binance symbol trading rules.
     const symbolInfo = await getValidatedSymbolInfo({
         adapter,
         symbol: entryOrder.strategy.symbol,
     });
 
-    // 6. Fetch the latest Binance ticker price.
+    // 12. Fetch latest market price.
     let ticker;
 
     try {
@@ -586,7 +808,7 @@ export const prepareOcoExitOrder = async ({
     } catch (error) {
         throw new ApiError(
             502,
-            "Unable to fetch current market price for OCO validation"
+            "Unable to fetch current market price for exit validation"
         );
     }
 
@@ -599,8 +821,8 @@ export const prepareOcoExitOrder = async ({
         );
     }
 
-    // 7. Calculate and validate TP/SL prices.
-    const ocoPrices = calculateOcoExitPrices({
+    // 13. Determine whether TP/SL has been crossed.
+    const exitPrices = calculateOcoExitPrices({
         entrySide: entryOrder.side,
         takeProfitPrice: takeProfitPrice.toString(),
         stopLossPrice: stopLossPrice.toString(),
@@ -608,24 +830,94 @@ export const prepareOcoExitOrder = async ({
         symbolInfo,
     });
 
-    // 8. Calculate a safe exit quantity.
+    // 14. Emergency MARKET exit.
+    // Also execute this path when a previous emergency attempt
+    // left residual exposure, even if the market recovered.
+    const requiresMarketExit =
+        exitPrices.requiresMarketExit || marketAttempts.length > 0;
+
+    if (requiresMarketExit) {
+        const triggeredExit =
+            previousTriggeredExit || exitPrices.triggeredExit;
+
+        if (!triggeredExit) {
+            throw new ApiError(
+                500,
+                "Emergency exit reason could not be determined"
+            );
+        }
+
+        const quantityResult = await calculateMarketExitQuantity({
+            adapter,
+            entrySide: entryOrder.side,
+            executedQuantity: remainingQuantity.toString(),
+            marketPrice: exitPrices.marketPrice,
+            symbolInfo,
+        });
+
+        const clientOrderId = `bp${randomBytes(16).toString("hex")}`;
+
+        const marketRequest = {
+            symbol: symbolInfo.symbol,
+            side: exitPrices.exitSide,
+            type: "MARKET",
+            quantity: quantityResult.quantity,
+            newClientOrderId: clientOrderId,
+            newOrderRespType: "FULL",
+        };
+
+        return {
+            exitType: "MARKET",
+            triggeredExit,
+
+            adapter,
+            userId,
+
+            entryOrderId: entryOrder.id,
+            entrySide: entryOrder.side,
+
+            strategyId: entryOrder.strategyId,
+            strategyLevelId: level.id,
+            exchangeAccountId: entryOrder.exchangeAccountId,
+
+            executionCycle: entryOrder.executionCycle,
+
+            symbol: symbolInfo.symbol,
+            exitSide: exitPrices.exitSide,
+
+            quantity: quantityResult.quantity,
+            remainingQuantity: remainingQuantity.toFixed(),
+            totalExitedQuantity: totalExitedQuantity.toFixed(),
+
+            attemptNumber,
+
+            marketPrice: exitPrices.marketPrice,
+
+            takeProfitPrice: exitPrices.takeProfitPrice,
+            stopLossPrice: exitPrices.stopLossPrice,
+
+            clientOrderId,
+            marketRequest,
+        };
+    }
+
+    // 15. Normal OCO path.
+    // No previous exits should exist here.
     const quantityResult = await calculateOcoExitQuantity({
         adapter,
         entrySide: entryOrder.side,
         executedQuantity: executedQuantity.toString(),
-        ocoPrices,
+        ocoPrices: exitPrices,
         symbolInfo,
     });
 
-    // 9. Generate unique client IDs.
     const clientOrderListId = `bp${randomBytes(16).toString("hex")}`;
     const aboveClientOrderId = `bp${randomBytes(16).toString("hex")}`;
     const belowClientOrderId = `bp${randomBytes(16).toString("hex")}`;
 
-    // 10. Build the exact Binance OCO request.
     const ocoRequest = {
         symbol: symbolInfo.symbol,
-        side: ocoPrices.exitSide,
+        side: exitPrices.exitSide,
         quantity: quantityResult.quantity,
 
         listClientOrderId: clientOrderListId,
@@ -636,31 +928,27 @@ export const prepareOcoExitOrder = async ({
     };
 
     if (entryOrder.side === "BUY") {
-        // BUY entry -> SELL exits.
-        // Above market: Take Profit.
-        // Below market: Stop Loss.
         Object.assign(ocoRequest, {
             aboveType: "TAKE_PROFIT",
-            aboveStopPrice: ocoPrices.takeProfitPrice,
+            aboveStopPrice: exitPrices.takeProfitPrice,
 
             belowType: "STOP_LOSS",
-            belowStopPrice: ocoPrices.stopLossPrice,
+            belowStopPrice: exitPrices.stopLossPrice,
         });
     } else {
-        // SELL entry -> BUY exits.
-        // Above market: Stop Loss.
-        // Below market: Take Profit.
         Object.assign(ocoRequest, {
             aboveType: "STOP_LOSS",
-            aboveStopPrice: ocoPrices.stopLossPrice,
+            aboveStopPrice: exitPrices.stopLossPrice,
 
             belowType: "TAKE_PROFIT",
-            belowStopPrice: ocoPrices.takeProfitPrice,
+            belowStopPrice: exitPrices.takeProfitPrice,
         });
     }
 
-
     return {
+        exitType: "OCO",
+        triggeredExit: null,
+
         adapter,
         userId,
 
@@ -674,12 +962,14 @@ export const prepareOcoExitOrder = async ({
         executionCycle: entryOrder.executionCycle,
 
         symbol: symbolInfo.symbol,
-        exitSide: ocoPrices.exitSide,
+        exitSide: exitPrices.exitSide,
 
         quantity: quantityResult.quantity,
 
-        takeProfitPrice: ocoPrices.takeProfitPrice,
-        stopLossPrice: ocoPrices.stopLossPrice,
+        attemptNumber: 1,
+
+        takeProfitPrice: exitPrices.takeProfitPrice,
+        stopLossPrice: exitPrices.stopLossPrice,
 
         clientOrderListId,
         aboveClientOrderId,
@@ -687,17 +977,16 @@ export const prepareOcoExitOrder = async ({
 
         ocoRequest,
     };
-
 };
+
+
+
 
 
 
 export const createPendingOcoRecords = async (preparedOco) => {
     if (!preparedOco?.ocoRequest) {
-        throw new ApiError(
-            400,
-            "Prepared OCO order data is required"
-        );
+        throw new ApiError(400, "Prepared OCO order data is required");
     }
 
     const {
@@ -721,21 +1010,20 @@ export const createPendingOcoRecords = async (preparedOco) => {
         !exchangeAccountId ||
         !entrySide ||
         !quantity ||
-        !clientOrderListId
+        !clientOrderListId ||
+        !Number.isInteger(executionCycle) ||
+        !aboveClientOrderId ||
+        !belowClientOrderId
     ) {
-        throw new ApiError(
-            400,
-            "Incomplete OCO record information"
-        );
+        throw new ApiError(400, "Incomplete OCO record information");
+    }
+
+    if (!["BUY", "SELL"].includes(entrySide)) {
+        throw new ApiError(400, "Invalid entry side");
     }
 
     const isBuyEntry = entrySide === "BUY";
 
-    // BUY entry:
-    // Above = Take Profit, Below = Stop Loss.
-    //
-    // SELL entry:
-    // Above = Stop Loss, Below = Take Profit.
     const aboveRole = isBuyEntry
         ? "TAKE_PROFIT"
         : "STOP_LOSS";
@@ -745,64 +1033,112 @@ export const createPendingOcoRecords = async (preparedOco) => {
         : "TAKE_PROFIT";
 
     try {
-        const [aboveOrder, belowOrder] =
-            await prisma.$transaction([
-                prisma.order.create({
-                    data: {
-                        userId,
-                        strategyId,
-                        strategyLevelId,
-                        exchangeAccountId,
+        const result = await prisma.$transaction(async (tx) => {
+            // Serialize all exit creation for this strategy level.
+            const lockedLevels = await tx.$queryRaw`
+                SELECT id, strategyId, executionCycle
+                FROM StrategyLevel
+                WHERE id = ${strategyLevelId}
+                FOR UPDATE
+            `;
 
-                        role: aboveRole,
-                        type: ocoRequest.aboveType,
-                        side: ocoRequest.side,
+            if (!lockedLevels.length) {
+                throw new ApiError(404, "Strategy level not found");
+            }
 
-                        status: "PENDING",
+            const lockedLevel = lockedLevels[0];
 
-                        clientOrderId: aboveClientOrderId,
-                        clientOrderListId,
+            if (
+                lockedLevel.strategyId !== strategyId ||
+                Number(lockedLevel.executionCycle) !== executionCycle
+            ) {
+                throw new ApiError(
+                    409,
+                    "Strategy level does not belong to the requested execution cycle"
+                );
+            }
 
-                        price: ocoRequest.abovePrice ?? null,
-                        stopPrice:
-                            ocoRequest.aboveStopPrice ?? null,
-
-                        quantity,
-                        executionCycle,
+            // Do not create OCO if another exit workflow already exists.
+            const existingExits = await tx.order.findMany({
+                where: {
+                    strategyLevelId,
+                    executionCycle,
+                    role: {
+                        in: ["TAKE_PROFIT", "STOP_LOSS"],
                     },
-                }),
+                },
+                select: {
+                    id: true,
+                    role: true,
+                    type: true,
+                    status: true,
+                    attemptNumber: true,
+                },
+            });
 
-                prisma.order.create({
-                    data: {
-                        userId,
-                        strategyId,
-                        strategyLevelId,
-                        exchangeAccountId,
+            if (existingExits.length > 0) {
+                throw new ApiError(
+                    409,
+                    "Exit orders already exist for this strategy level and execution cycle"
+                );
+            }
 
-                        role: belowRole,
-                        type: ocoRequest.belowType,
-                        side: ocoRequest.side,
+            const aboveOrder = await tx.order.create({
+                data: {
+                    userId,
+                    strategyId,
+                    strategyLevelId,
+                    exchangeAccountId,
 
-                        status: "PENDING",
+                    role: aboveRole,
+                    type: ocoRequest.aboveType,
+                    side: ocoRequest.side,
 
-                        clientOrderId: belowClientOrderId,
-                        clientOrderListId,
+                    status: "PENDING",
 
-                        price: ocoRequest.belowPrice ?? null,
-                        stopPrice:
-                            ocoRequest.belowStopPrice ?? null,
+                    clientOrderId: aboveClientOrderId,
+                    clientOrderListId,
 
-                        quantity,
-                        executionCycle,
-                    },
-                }),
-            ]);
+                    price: ocoRequest.abovePrice ?? null,
+                    stopPrice: ocoRequest.aboveStopPrice ?? null,
 
-        return {
-            aboveOrder,
-            belowOrder,
-            clientOrderListId,
-        };
+                    quantity,
+                    executionCycle,
+                },
+            });
+
+            const belowOrder = await tx.order.create({
+                data: {
+                    userId,
+                    strategyId,
+                    strategyLevelId,
+                    exchangeAccountId,
+
+                    role: belowRole,
+                    type: ocoRequest.belowType,
+                    side: ocoRequest.side,
+
+                    status: "PENDING",
+
+                    clientOrderId: belowClientOrderId,
+                    clientOrderListId,
+
+                    price: ocoRequest.belowPrice ?? null,
+                    stopPrice: ocoRequest.belowStopPrice ?? null,
+
+                    quantity,
+                    executionCycle,
+                },
+            });
+
+            return {
+                aboveOrder,
+                belowOrder,
+                clientOrderListId,
+            };
+        });
+
+        return result;
 
     } catch (error) {
         if (error.code === "P2002") {
@@ -815,6 +1151,7 @@ export const createPendingOcoRecords = async (preparedOco) => {
         throw error;
     }
 };
+
 
 const getOcoLegOrderDetails = async ({
     adapter,
@@ -857,6 +1194,325 @@ const getOcoLegOrderDetails = async ({
 
 
 export const submitOcoExitOrder = async (preparedOco) => {
+
+    // =========================================================
+    // EMERGENCY MARKET EXIT
+    // =========================================================
+
+    if (preparedOco?.exitType === "MARKET") {
+        const {
+            adapter,
+            userId,
+            entryOrderId,
+            entrySide,
+            strategyId,
+            strategyLevelId,
+            exchangeAccountId,
+            executionCycle,
+            symbol,
+            exitSide,
+            quantity,
+            triggeredExit,
+            attemptNumber,
+            clientOrderId,
+            marketRequest,
+        } = preparedOco;
+
+        if (
+            !Number.isInteger(attemptNumber) ||
+            attemptNumber < 1 ||
+            !adapter ||
+            !userId ||
+            !entryOrderId ||
+            !strategyId ||
+            !strategyLevelId ||
+            !exchangeAccountId ||
+            !symbol ||
+            !quantity ||
+            !clientOrderId ||
+            !marketRequest ||
+            !["TAKE_PROFIT", "STOP_LOSS"].includes(triggeredExit) ||
+            !["BUY", "SELL"].includes(entrySide) ||
+            !["BUY", "SELL"].includes(exitSide)
+        ) {
+            throw new ApiError(400, "Invalid prepared emergency market exit data");
+        }
+
+        // 1. Persist the emergency exit before contacting Binance.
+        // 1. Atomically reserve the emergency MARKET exit.
+        let localOrder;
+
+        try {
+            localOrder = await prisma.$transaction(async (tx) => {
+                // Lock the StrategyLevel row.
+                // Other workers attempting an emergency exit for this
+                // level must wait until this transaction finishes.
+                const lockedLevels = await tx.$queryRaw`
+            SELECT id
+            FROM StrategyLevel
+            WHERE id = ${strategyLevelId}
+            FOR UPDATE
+        `;
+
+                if (!lockedLevels.length) {
+                    throw new ApiError(
+                        404,
+                        "Strategy level not found"
+                    );
+                }
+
+                // Fetch every existing exit for this execution cycle.
+                const existingExits = await tx.order.findMany({
+                    where: {
+                        strategyLevelId,
+                        executionCycle,
+                        role: {
+                            in: ["TAKE_PROFIT", "STOP_LOSS"],
+                        },
+                    },
+                    orderBy: {
+                        attemptNumber: "asc",
+                    },
+                });
+
+                // Emergency MARKET and normal OCO orders must not coexist.
+                const existingOcoOrders = existingExits.filter(
+                    (order) => order.type !== "MARKET"
+                );
+
+                if (existingOcoOrders.length > 0) {
+                    throw new ApiError(
+                        409,
+                        "Existing OCO exits prevent emergency MARKET submission."
+                    );
+                }
+
+                const marketAttempts = existingExits.filter(
+                    (order) => order.type === "MARKET"
+                );
+
+                // All emergency attempts must retain the original exit reason.
+                const existingRoles = new Set(
+                    marketAttempts.map((order) => order.role)
+                );
+
+                if (
+                    existingRoles.size > 0 &&
+                    (
+                        existingRoles.size !== 1 ||
+                        !existingRoles.has(triggeredExit)
+                    )
+                ) {
+                    throw new ApiError(
+                        409,
+                        "Emergency exit role does not match previous attempts."
+                    );
+                }
+
+                // Never submit while another MARKET attempt is unresolved.
+                const activeStatuses = [
+                    "PENDING",
+                    "NEW",
+                    "PARTIALLY_FILLED",
+                    "UNKNOWN",
+                ];
+
+                const hasActiveAttempt = marketAttempts.some(
+                    (order) => activeStatuses.includes(order.status)
+                );
+
+                if (hasActiveAttempt) {
+                    throw new ApiError(
+                        409,
+                        "An emergency MARKET exit is already active or awaiting reconciliation."
+                    );
+                }
+
+                // Verify that the next attempt number is correct.
+                const highestAttemptNumber = marketAttempts.reduce(
+                    (highest, order) =>
+                        Math.max(highest, order.attemptNumber),
+                    0
+                );
+
+                const expectedAttemptNumber = highestAttemptNumber + 1;
+
+                if (attemptNumber !== expectedAttemptNumber) {
+                    throw new ApiError(
+                        409,
+                        "Emergency MARKET attempt number is outdated. Recalculate the next attempt."
+                    );
+                }
+
+                // Reserve the attempt before contacting Binance.
+                return tx.order.create({
+                    data: {
+                        userId,
+                        strategyId,
+                        strategyLevelId,
+                        exchangeAccountId,
+
+                        role: triggeredExit,
+                        type: "MARKET",
+                        side: exitSide,
+                        status: "PENDING",
+
+                        clientOrderId,
+
+                        price: null,
+                        stopPrice: null,
+
+                        quantity,
+                        executedQuantity: "0",
+                        executedQuoteQty: "0",
+
+                        executionCycle,
+                        attemptNumber,
+                    },
+                });
+            });
+        } catch (error) {
+            if (error.code === "P2002") {
+                throw new ApiError(
+                    409,
+                    `Emergency MARKET exit attempt ${attemptNumber} already exists.`
+                );
+            }
+
+            throw error;
+        }
+
+        // 2. Helpers for safely updating the local order.
+        const markMarketOrderUnknown = async () => {
+            await prisma.order.updateMany({
+                where: {
+                    id: localOrder.id,
+                    status: {
+                        in: ["PENDING", "UNKNOWN"],
+                    },
+                },
+                data: {
+                    status: "UNKNOWN",
+                },
+            });
+        };
+
+        // 3. Submit the MARKET order.
+        let exchangeOrder;
+
+        try {
+            exchangeOrder = await adapter.placeOrder(marketRequest);
+        } catch (submitError) {
+            const errorType = classifyBinanceError(submitError);
+
+            if (errorType === "DEFINITE_REJECTION") {
+                await prisma.order.updateMany({
+                    where: {
+                        id: localOrder.id,
+                        status: {
+                            in: ["PENDING", "UNKNOWN"],
+                        },
+                    },
+                    data: {
+                        status: "REJECTED",
+                    },
+                });
+
+                throw new ApiError(
+                    400,
+                    "Binance rejected the emergency market exit. The local order has been marked REJECTED."
+                );
+            }
+
+            // Never blindly resubmit an uncertain MARKET order.
+            // First check whether Binance accepted the original request.
+            try {
+                exchangeOrder = await adapter.getOrder({
+                    symbol,
+                    origClientOrderId: clientOrderId,
+                });
+            } catch (lookupError) {
+                await markMarketOrderUnknown();
+
+                throw new ApiError(
+                    503,
+                    "Emergency market exit outcome is unknown. The order has been marked UNKNOWN for reconciliation."
+                );
+            }
+        }
+
+        // 4. Validate the exchange response.
+        if (
+            !exchangeOrder ||
+            exchangeOrder.orderId === undefined ||
+            exchangeOrder.orderId === null ||
+            !exchangeOrder.status
+        ) {
+            await markMarketOrderUnknown();
+
+            throw new ApiError(
+                502,
+                "Binance returned incomplete emergency market order information. Reconciliation is required."
+            );
+        }
+
+        const statusMap = {
+            NEW: "NEW",
+            PARTIALLY_FILLED: "PARTIALLY_FILLED",
+            FILLED: "FILLED",
+            CANCELED: "CANCELED",
+            REJECTED: "REJECTED",
+            EXPIRED: "EXPIRED",
+            EXPIRED_IN_MATCH: "EXPIRED",
+        };
+
+        const exchangeStatus = statusMap[exchangeOrder.status];
+
+        if (!exchangeStatus) {
+            await markMarketOrderUnknown();
+
+            throw new ApiError(
+                502,
+                "Binance returned an unrecognized emergency market order status. Reconciliation is required."
+            );
+        }
+
+        // 5. Persist the Binance-confirmed order details.
+        const updatedOrder = await prisma.order.update({
+            where: {
+                id: localOrder.id,
+            },
+            data: {
+                status: exchangeStatus,
+
+                exchangeOrderId: String(exchangeOrder.orderId),
+
+                executedQuantity: exchangeOrder.executedQty ?? "0",
+
+                executedQuoteQty:
+                    exchangeOrder.cummulativeQuoteQty ?? "0",
+
+                submittedAt: new Date(),
+
+                filledAt:
+                    exchangeStatus === "FILLED" ? new Date() : null,
+
+                canceledAt:
+                    ["CANCELED", "EXPIRED", "REJECTED"].includes(exchangeStatus)
+                        ? new Date()
+                        : null,
+            },
+        });
+
+        return {
+            success: true,
+            exitType: "MARKET",
+            triggeredExit,
+            order: updatedOrder,
+        };
+    }
+
+
     const {
         adapter,
         clientOrderListId,
@@ -1322,8 +1978,23 @@ export const prepareEntryOrder = async ({
         executionCycle: strategy.executionCycle,
     };
 };
+
 const createOcoForEntryIfMissing = async (entryOrder) => {
     const eligibleEntryStatuses = [
+        "FILLED",
+        "CANCELED",
+        "EXPIRED",
+        "REJECTED",
+    ];
+
+    const activeMarketStatuses = [
+        "PENDING",
+        "NEW",
+        "PARTIALLY_FILLED",
+        "UNKNOWN",
+    ];
+
+    const terminalMarketStatuses = [
         "FILLED",
         "CANCELED",
         "EXPIRED",
@@ -1333,7 +2004,7 @@ const createOcoForEntryIfMissing = async (entryOrder) => {
     if (
         entryOrder.role !== "ENTRY" ||
         !eligibleEntryStatuses.includes(entryOrder.status) ||
-        Number(entryOrder.executedQuantity) <= 0
+        new Decimal(entryOrder.executedQuantity.toString()).lte(0)
     ) {
         return null;
     }
@@ -1347,43 +2018,160 @@ const createOcoForEntryIfMissing = async (entryOrder) => {
                     in: ["TAKE_PROFIT", "STOP_LOSS"],
                 },
             },
+            orderBy: [
+                { createdAt: "asc" },
+                { attemptNumber: "asc" },
+            ],
         });
 
-    // Step 1: Check for existing exit records.
-    const existingExits = await findExistingExits();
+    const resolveExistingExits = async (existingExits) => {
+        if (!existingExits.length) {
+            return null;
+        }
 
-    if (existingExits.length === 2) {
-        return existingExits;
-    }
+        const marketAttempts = existingExits.filter(
+            (order) => order.type === "MARKET"
+        );
 
-    // A single record indicates an inconsistent pair.
-    // Do not create another OCO automatically.
-    if (existingExits.length === 1) {
+        const ocoOrders = existingExits.filter(
+            (order) => order.type !== "MARKET"
+        );
+
+        // Never allow MARKET exits and OCO exits to coexist.
+        if (marketAttempts.length && ocoOrders.length) {
+            throw new ApiError(
+                409,
+                "Inconsistent exit records found: MARKET and OCO orders coexist for this execution cycle."
+            );
+        }
+
+        // Handle emergency MARKET exit attempts.
+        if (marketAttempts.length) {
+            // All emergency attempts must represent the same exit reason.
+            const exitRoles = new Set(
+                marketAttempts.map((order) => order.role)
+            );
+
+            if (exitRoles.size !== 1) {
+                throw new ApiError(
+                    409,
+                    "Inconsistent MARKET exit attempts found with different exit roles."
+                );
+            }
+
+            // Never retry while any previous attempt may still be executing.
+            const hasActiveAttempt = marketAttempts.some((order) =>
+                activeMarketStatuses.includes(order.status)
+            );
+
+            if (hasActiveAttempt) {
+                return marketAttempts;
+            }
+
+            // Unknown or unexpected statuses must be handled conservatively.
+            const allAttemptsTerminal = marketAttempts.every((order) =>
+                terminalMarketStatuses.includes(order.status)
+            );
+
+            if (!allAttemptsTerminal) {
+                return marketAttempts;
+            }
+
+            // Calculate how much of the original entry quantity has been exited.
+            const totalExitedQuantity = marketAttempts.reduce(
+                (total, order) =>
+                    total.plus(order.executedQuantity.toString()),
+                new Decimal(0)
+            );
+
+            const entryQuantity = new Decimal(
+                entryOrder.executedQuantity.toString()
+            );
+
+            if (totalExitedQuantity.gt(entryQuantity)) {
+                throw new ApiError(
+                    409,
+                    "Emergency exit attempts executed more quantity than the original entry."
+                );
+            }
+
+            // All exposure has been closed.
+            if (totalExitedQuantity.gte(entryQuantity)) {
+                return marketAttempts;
+            }
+
+            // All attempts are terminal, but residual exposure remains.
+            // prepareOcoExitOrder() will calculate the remaining quantity
+            // and assign the next attemptNumber.
+            return null;
+        }
+
+        // Handle normal OCO exits.
+        if (ocoOrders.length === 2) {
+            const hasTakeProfit = ocoOrders.some(
+                (order) => order.role === "TAKE_PROFIT"
+            );
+
+            const hasStopLoss = ocoOrders.some(
+                (order) => order.role === "STOP_LOSS"
+            );
+
+            if (hasTakeProfit && hasStopLoss) {
+                return ocoOrders;
+            }
+
+            throw new ApiError(
+                409,
+                "Invalid OCO exit records found. Manual reconciliation is required."
+            );
+        }
+
+        if (ocoOrders.length === 1) {
+            throw new ApiError(
+                409,
+                "Incomplete OCO records found. Manual reconciliation is required."
+            );
+        }
+
         throw new ApiError(
             409,
-            "Incomplete OCO records found. Manual reconciliation is required."
+            "Unexpected exit records found. Manual reconciliation is required."
         );
+    };
+
+    // 1. Check existing exit records.
+    const existingExits = await findExistingExits();
+
+    const resolvedExits = await resolveExistingExits(existingExits);
+
+    if (resolvedExits) {
+        return resolvedExits;
     }
 
-    // Step 2: Attempt OCO creation.
+    // 2. No exits exist, or previous MARKET attempts are terminal
+    // and residual exposure still needs to be closed.
     try {
         return await createAndSubmitOcoForEntry({
             userId: entryOrder.userId,
             entryOrderId: entryOrder.id,
         });
     } catch (error) {
-        // Step 3: Another worker may have created the records first.
+        // Another worker may have created the next attempt first.
         if (error.code === "P2002") {
             const concurrentExits = await findExistingExits();
 
-            if (concurrentExits.length === 2) {
-                return concurrentExits;
+            const resolvedConcurrentExits =
+                await resolveExistingExits(concurrentExits);
+
+            if (resolvedConcurrentExits) {
+                return resolvedConcurrentExits;
             }
         }
 
         throw error;
     }
 };
+
 
 const assertStrategyRunningForEntry = async ({
     userId,
@@ -1649,6 +2437,7 @@ export const submitEntryOrder = async ({
 };
 
 
+
 export const recoverMissingOcoOrders = async () => {
     const eligibleStatuses = [
         "FILLED",
@@ -1671,8 +2460,6 @@ export const recoverMissingOcoOrders = async () => {
         select: {
             id: true,
             userId: true,
-            role: true,
-            status: true,
             executedQuantity: true,
             strategyLevelId: true,
             executionCycle: true,
@@ -1687,6 +2474,7 @@ export const recoverMissingOcoOrders = async () => {
         checked: entryOrders.length,
         recovered: 0,
         skipped: 0,
+        needsAttention: 0,
         failed: 0,
     };
 
@@ -1694,67 +2482,86 @@ export const recoverMissingOcoOrders = async () => {
         return results;
     }
 
-    // Step 2: Find existing TP/SL records for these entries.
-    const existingExits = await prisma.order.findMany({
-        where: {
-            OR: entryOrders.map((entry) => ({
-                strategyLevelId: entry.strategyLevelId,
-                executionCycle: entry.executionCycle,
-                role: {
-                    in: ["TAKE_PROFIT", "STOP_LOSS"],
-                },
-            })),
-        },
-        select: {
-            strategyLevelId: true,
-            executionCycle: true,
-        },
-    });
-
-    // Build a set of strategy-level/execution-cycle combinations
-    // that already have at least one exit record.
-    const existingExitKeys = new Set(
-        existingExits.map(
-            (order) =>
-                `${order.strategyLevelId}:${order.executionCycle}`
-        )
-    );
-
-    // Step 3: Only process entries with no existing exit records.
-    const missingProtectionEntries = entryOrders.filter(
-        (entry) =>
-            !existingExitKeys.has(
-                `${entry.strategyLevelId}:${entry.executionCycle}`
-            )
-    );
-
-    results.skipped =
-        entryOrders.length - missingProtectionEntries.length;
-
-    // Process a limited batch per worker cycle.
-    const batch = missingProtectionEntries.slice(0, 25);
-
-    for (const entryOrder of batch) {
+    // Step 2: Process every eligible entry.
+    for (const entryOrder of entryOrders) {
         try {
+            // Snapshot existing exits before recovery.
+            const previousExits = await prisma.order.findMany({
+                where: {
+                    strategyLevelId: entryOrder.strategyLevelId,
+                    executionCycle: entryOrder.executionCycle,
+                    role: {
+                        in: ["TAKE_PROFIT", "STOP_LOSS"],
+                    },
+                },
+                select: {
+                    id: true,
+                },
+            });
+
+            const previousExitIds = new Set(
+                previousExits.map((exit) => exit.id)
+            );
+
+            // The central helper decides whether to:
+            // - Create initial OCO protection.
+            // - Wait for an active MARKET attempt.
+            // - Retry residual MARKET exposure.
+            // - Skip an already completed exit.
+            // - Reject inconsistent exit records.
             await createOcoForEntryIfMissing(entryOrder);
 
-            results.recovered++;
+            // Check whether new exit records were created.
+            const currentExits = await prisma.order.findMany({
+                where: {
+                    strategyLevelId: entryOrder.strategyLevelId,
+                    executionCycle: entryOrder.executionCycle,
+                    role: {
+                        in: ["TAKE_PROFIT", "STOP_LOSS"],
+                    },
+                },
+                select: {
+                    id: true,
+                },
+            });
 
-            console.log(
-                `OCO protection recovered for entry order ${entryOrder.id}`
+            const createdNewExit = currentExits.some(
+                (exit) => !previousExitIds.has(exit.id)
             );
+
+            if (createdNewExit) {
+                results.recovered++;
+
+                console.log(
+                    `Exit recovery completed for entry ${entryOrder.id}`
+                );
+            } else {
+                results.skipped++;
+            }
         } catch (error) {
+            if (error.statusCode === 409) {
+                results.needsAttention++;
+
+                console.error(
+                    `Exit recovery needs attention for entry ${entryOrder.id}:`,
+                    error.message
+                );
+
+                continue;
+            }
+
             results.failed++;
 
             console.error(
-                `OCO recovery failed for entry order ${entryOrder.id}:`,
-                error.message
+                `Exit recovery failed for entry ${entryOrder.id}:`,
+                error
             );
         }
     }
 
     return results;
 };
+
 
 
 const statusMap = {
@@ -1766,6 +2573,7 @@ const statusMap = {
     EXPIRED: "EXPIRED",
     EXPIRED_IN_MATCH: "EXPIRED",
 };
+
 
 
 
@@ -1829,16 +2637,19 @@ export const syncOrderStatus = async ({
         );
     }
 
-    const executedQty = Number(exchangeOrder.executedQty ?? 0);
-    const executedQuoteQty = Number(
-        exchangeOrder.cummulativeQuoteQty ?? 0
+    const executedQty = new Decimal(
+        exchangeOrder.executedQty ?? "0"
+    );
+
+    const executedQuoteQty = new Decimal(
+        exchangeOrder.cummulativeQuoteQty ?? "0"
     );
 
     if (
-        !Number.isFinite(executedQty) ||
-        executedQty < 0 ||
-        !Number.isFinite(executedQuoteQty) ||
-        executedQuoteQty < 0
+        !executedQty.isFinite() ||
+        executedQty.lt(0) ||
+        !executedQuoteQty.isFinite() ||
+        executedQuoteQty.lt(0)
     ) {
         throw new ApiError(
             502,
@@ -1846,7 +2657,9 @@ export const syncOrderStatus = async ({
         );
     }
 
-    // 5. Handle partially filled entry orders.
+    // 5. Handle partially filled ENTRY orders.
+    // Cancel the remaining entry quantity before protecting
+    // the confirmed executed quantity.
     if (
         order.role === "ENTRY" &&
         exchangeOrder.status === "PARTIALLY_FILLED"
@@ -1857,8 +2670,11 @@ export const syncOrderStatus = async ({
             symbol: order.strategy.symbol,
         });
 
-        // Protect the confirmed executed quantity.
-        if (Number(result.order.executedQuantity) > 0) {
+        if (
+            new Decimal(
+                result.order.executedQuantity.toString()
+            ).gt(0)
+        ) {
             await createOcoForEntryIfMissing(result.order);
         }
 
@@ -1875,12 +2691,12 @@ export const syncOrderStatus = async ({
         );
     }
 
-    // 7. Update the local order.
+    // 7. Prepare database update.
     const updateData = {
         status: newStatus,
         exchangeOrderId: String(exchangeOrder.orderId),
-        executedQuantity: String(executedQty),
-        executedQuoteQty: String(executedQuoteQty),
+        executedQuantity: executedQty.toFixed(),
+        executedQuoteQty: executedQuoteQty.toFixed(),
     };
 
     if (!order.submittedAt) {
@@ -1891,10 +2707,14 @@ export const syncOrderStatus = async ({
         updateData.filledAt = new Date();
     }
 
-    if (newStatus === "CANCELED" && !order.canceledAt) {
+    if (
+        ["CANCELED", "EXPIRED", "REJECTED"].includes(newStatus) &&
+        !order.canceledAt
+    ) {
         updateData.canceledAt = new Date();
     }
 
+    // 8. Persist the exchange-confirmed status.
     const updatedOrder = await prisma.order.update({
         where: {
             id: order.id,
@@ -1902,19 +2722,58 @@ export const syncOrderStatus = async ({
         data: updateData,
     });
 
-    // 8. Create TP/SL protection for executed terminal entries.
+    const terminalStatuses = [
+        "FILLED",
+        "CANCELED",
+        "EXPIRED",
+        "REJECTED",
+    ];
+
+    // 9. ENTRY order protection.
     if (
         updatedOrder.role === "ENTRY" &&
-        ["FILLED", "CANCELED", "EXPIRED", "REJECTED"].includes(
-            updatedOrder.status
-        ) &&
-        Number(updatedOrder.executedQuantity) > 0
+        terminalStatuses.includes(updatedOrder.status) &&
+        new Decimal(
+            updatedOrder.executedQuantity.toString()
+        ).gt(0)
     ) {
         await createOcoForEntryIfMissing(updatedOrder);
     }
 
+    // 10. MARKET exit recovery.
+    // Once Binance confirms a MARKET exit attempt is terminal,
+    // check whether any entry exposure remains.
+    if (
+        updatedOrder.type === "MARKET" &&
+        ["TAKE_PROFIT", "STOP_LOSS"].includes(updatedOrder.role) &&
+        terminalStatuses.includes(updatedOrder.status)
+    ) {
+        const entryOrder = await prisma.order.findFirst({
+            where: {
+                userId: updatedOrder.userId,
+                strategyLevelId: updatedOrder.strategyLevelId,
+                executionCycle: updatedOrder.executionCycle,
+                role: "ENTRY",
+            },
+        });
+
+        if (!entryOrder) {
+            throw new ApiError(
+                404,
+                "Original entry order not found for MARKET exit recovery"
+            );
+        }
+
+        // This function checks all MARKET attempts:
+        // - Fully exited: no action.
+        // - Residual exposure: prepare the next MARKET attempt.
+        // - Active/uncertain attempt: no duplicate submission.
+        await createOcoForEntryIfMissing(entryOrder);
+    }
+
     return updatedOrder;
 };
+
 
 
 
@@ -2256,18 +3115,34 @@ export const syncActiveOcoOrders = async () => {
 };
 
 
+
 export const syncActiveOrders = async () => {
-    // 1. Find all orders that are still active.
+    // 1. Find active ENTRY orders and emergency MARKET exits.
     const activeOrders = await prisma.order.findMany({
         where: {
-            role: "ENTRY",
-            status: {
-                in: ["NEW", "PARTIALLY_FILLED"],
-            },
+            OR: [
+                {
+                    role: "ENTRY",
+                    status: {
+                        in: ["NEW", "PARTIALLY_FILLED"],
+                    },
+                },
+                {
+                    role: {
+                        in: ["TAKE_PROFIT", "STOP_LOSS"],
+                    },
+                    type: "MARKET",
+                    status: {
+                        in: ["NEW", "PARTIALLY_FILLED"],
+                    },
+                },
+            ],
         },
         select: {
             id: true,
             userId: true,
+            role: true,
+            type: true,
         },
         orderBy: {
             createdAt: "asc",
@@ -2281,7 +3156,7 @@ export const syncActiveOrders = async () => {
         failed: 0,
     };
 
-    // 2. Synchronize each order with its exchange.
+    // 2. Synchronize each active order with Binance.
     for (const order of activeOrders) {
         try {
             await syncOrderStatus({
@@ -2294,7 +3169,7 @@ export const syncActiveOrders = async () => {
             results.failed++;
 
             console.error(
-                `Failed to synchronize order ${order.id}:`,
+                `Failed to synchronize ${order.type} ${order.role} order ${order.id}:`,
                 error.message
             );
         }
@@ -2303,18 +3178,36 @@ export const syncActiveOrders = async () => {
     return results;
 };
 
+
+
+
+
 export const reconcileUncertainOrders = async () => {
     // Avoid checking freshly-created PENDING orders.
     const olderThan = new Date(Date.now() - 60 * 1000);
 
+    const uncertainStatuses = [
+        { status: "UNKNOWN" },
+        {
+            status: "PENDING",
+            createdAt: { lt: olderThan },
+        },
+    ];
+
+    // 1. Find uncertain ENTRY and emergency MARKET orders.
     const uncertainOrders = await prisma.order.findMany({
         where: {
-            role: "ENTRY",
             OR: [
-                { status: "UNKNOWN" },
                 {
-                    status: "PENDING",
-                    createdAt: { lt: olderThan },
+                    role: "ENTRY",
+                    OR: uncertainStatuses,
+                },
+                {
+                    role: {
+                        in: ["TAKE_PROFIT", "STOP_LOSS"],
+                    },
+                    type: "MARKET",
+                    OR: uncertainStatuses,
                 },
             ],
         },
@@ -2322,6 +3215,8 @@ export const reconcileUncertainOrders = async () => {
             id: true,
             userId: true,
             clientOrderId: true,
+            role: true,
+            type: true,
         },
         orderBy: {
             createdAt: "asc",
@@ -2329,15 +3224,55 @@ export const reconcileUncertainOrders = async () => {
         take: 25,
     });
 
+    // 2. Find uncertain normal OCO legs.
+    const uncertainOcoOrders = await prisma.order.findMany({
+        where: {
+            role: {
+                in: ["TAKE_PROFIT", "STOP_LOSS"],
+            },
+            type: {
+                not: "MARKET",
+            },
+            clientOrderListId: {
+                not: null,
+            },
+            OR: uncertainStatuses,
+        },
+        select: {
+            userId: true,
+            clientOrderListId: true,
+        },
+        orderBy: {
+            createdAt: "asc",
+        },
+        take: 50,
+    });
+
+    // 3. Group by OCO list ID.
+    // We only need one uncertain leg to identify the list.
+    // syncOcoOrderList fetches BOTH legs from the database.
+    const ocoGroups = new Map();
+
+    for (const order of uncertainOcoOrders) {
+        const groupKey = `${order.userId}:${order.clientOrderListId}`;
+
+        if (!ocoGroups.has(groupKey)) {
+            ocoGroups.set(groupKey, {
+                userId: order.userId,
+                clientOrderListId: order.clientOrderListId,
+            });
+        }
+    }
+
     const results = {
-        checked: uncertainOrders.length,
+        checked: uncertainOrders.length + ocoGroups.size,
         reconciled: 0,
         unresolved: 0,
     };
 
+    // 4. Reconcile ENTRY and emergency MARKET orders.
     for (const order of uncertainOrders) {
         try {
-            // Query Binance using the original client order ID.
             const updatedOrder = await syncOrderStatus({
                 userId: order.userId,
                 orderId: order.id,
@@ -2346,14 +3281,38 @@ export const reconcileUncertainOrders = async () => {
             results.reconciled++;
 
             console.log(
-                `Order ${order.clientOrderId} reconciled: ${updatedOrder.status}`
+                `${order.type} ${order.role} order ${order.clientOrderId} reconciled: ${updatedOrder.status}`
             );
         } catch (error) {
-            // Do not automatically resubmit an uncertain order.
             results.unresolved++;
 
             console.error(
-                `Order ${order.clientOrderId} remains unresolved:`,
+                `${order.type} ${order.role} order ${order.clientOrderId} remains unresolved:`,
+                error.message
+            );
+        }
+    }
+
+    // 5. Reconcile each OCO list once.
+    for (const group of ocoGroups.values()) {
+        const { userId, clientOrderListId } = group;
+
+        try {
+            const result = await syncOcoOrderList({
+                userId,
+                clientOrderListId,
+            });
+
+            results.reconciled++;
+
+            console.log(
+                `OCO list ${clientOrderListId} reconciled successfully. Exchange list ID: ${result.exchangeOrderListId}`
+            );
+        } catch (error) {
+            results.unresolved++;
+
+            console.error(
+                `OCO list ${clientOrderListId} remains unresolved:`,
                 error.message
             );
         }
@@ -2363,37 +3322,31 @@ export const reconcileUncertainOrders = async () => {
 };
 
 
+
+
+
 // Cancel the unfilled remainder of a partially filled entry order
 // and confirm its final execution quantity with Binance.
+
 export const cancelAndConfirmPartialEntry = async ({
     adapter,
     order,
     symbol,
 }) => {
     if (!adapter || !order || !symbol) {
-        throw new ApiError(
-            400,
-            "Adapter, order and symbol are required"
-        );
+        throw new ApiError(400, "Adapter, order and symbol are required");
     }
 
     if (order.role !== "ENTRY") {
-        throw new ApiError(
-            400,
-            "Only entry orders can use partial-fill cancellation"
-        );
+        throw new ApiError(400, "Only entry orders can use partial-fill cancellation");
     }
 
     if (!["PENDING", "UNKNOWN", "NEW", "PARTIALLY_FILLED"].includes(order.status)) {
-        throw new ApiError(
-            400,
-            "Entry order has an invalid status for partial-fill cancellation"
-        );
+        throw new ApiError(400, "Entry order has an invalid status for partial-fill cancellation");
     }
 
-    // 1. Request cancellation of the remaining quantity.
-    // If the order filled just before cancellation, Binance may reject
-    // the cancellation. We still fetch its final status below.
+    // 1. Request cancellation of the remaining entry quantity.
+    // Cancellation can fail if Binance has already filled the order.
     try {
         await adapter.cancelOrder({
             symbol,
@@ -2406,7 +3359,7 @@ export const cancelAndConfirmPartialEntry = async ({
         );
     }
 
-    // 2. Always fetch the latest order state from Binance.
+    // 2. Always retrieve the exchange-confirmed order state.
     let exchangeOrder;
 
     try {
@@ -2421,7 +3374,18 @@ export const cancelAndConfirmPartialEntry = async ({
         );
     }
 
-    // 3. Map the exchange status to our database enum.
+    if (
+        !exchangeOrder ||
+        exchangeOrder.orderId == null ||
+        !exchangeOrder.status
+    ) {
+        throw new ApiError(
+            502,
+            "Binance returned incomplete entry order information"
+        );
+    }
+
+    // 3. Map Binance statuses.
     const statusMap = {
         NEW: "NEW",
         PARTIALLY_FILLED: "PARTIALLY_FILLED",
@@ -2429,6 +3393,7 @@ export const cancelAndConfirmPartialEntry = async ({
         CANCELED: "CANCELED",
         REJECTED: "REJECTED",
         EXPIRED: "EXPIRED",
+        EXPIRED_IN_MATCH: "EXPIRED",
     };
 
     const finalStatus = statusMap[exchangeOrder.status];
@@ -2440,29 +3405,58 @@ export const cancelAndConfirmPartialEntry = async ({
         );
     }
 
-    // 4. Do not proceed while the order is still active.
-    // We cannot safely create exits until the remaining quantity
-    // is confirmed as canceled or the order is completely filled.
-    if (
-        finalStatus === "NEW" ||
-        finalStatus === "PARTIALLY_FILLED"
-    ) {
+    // 4. Do not protect an order whose remaining quantity
+    // has not been confirmed as canceled.
+    const terminalStatuses = [
+        "FILLED",
+        "CANCELED",
+        "EXPIRED",
+        "REJECTED",
+    ];
+
+    if (!terminalStatuses.includes(finalStatus)) {
         throw new ApiError(
             409,
             "Entry order is still active. Its remaining quantity has not been confirmed as canceled."
         );
     }
 
-    // 5. Persist the final exchange state.
+    // 5. Validate final executed quantities.
     const executedQuantity = new Decimal(
         exchangeOrder.executedQty ?? "0"
     );
 
+    const executedQuoteQty = new Decimal(
+        exchangeOrder.cummulativeQuoteQty ?? "0"
+    );
+
+    if (
+        !executedQuantity.isFinite() ||
+        executedQuantity.lt(0) ||
+        !executedQuoteQty.isFinite() ||
+        executedQuoteQty.lt(0)
+    ) {
+        throw new ApiError(
+            502,
+            "Binance returned invalid final execution quantities"
+        );
+    }
+
+    const originalQuantity = new Decimal(order.quantity.toString());
+
+    if (executedQuantity.gt(originalQuantity)) {
+        throw new ApiError(
+            502,
+            "Binance reported an executed quantity greater than the original entry quantity"
+        );
+    }
+
+    // 6. Persist the exchange-confirmed final state.
     const updateData = {
         status: finalStatus,
         exchangeOrderId: String(exchangeOrder.orderId),
         executedQuantity: executedQuantity.toFixed(),
-        executedQuoteQty: exchangeOrder.cummulativeQuoteQty ?? "0",
+        executedQuoteQty: executedQuoteQty.toFixed(),
     };
 
     if (!order.submittedAt) {
@@ -2473,7 +3467,10 @@ export const cancelAndConfirmPartialEntry = async ({
         updateData.filledAt = new Date();
     }
 
-    if (finalStatus === "CANCELED" && !order.canceledAt) {
+    if (
+        ["CANCELED", "EXPIRED", "REJECTED"].includes(finalStatus) &&
+        !order.canceledAt
+    ) {
         updateData.canceledAt = new Date();
     }
 
@@ -2489,6 +3486,6 @@ export const cancelAndConfirmPartialEntry = async ({
         executedQuantity: executedQuantity.toFixed(),
         hasFilledQuantity: executedQuantity.gt(0),
         isFullyFilled: finalStatus === "FILLED",
-        isCanceled: finalStatus === "CANCELED",
+        isCanceled: ["CANCELED", "EXPIRED", "REJECTED"].includes(finalStatus),
     };
 };

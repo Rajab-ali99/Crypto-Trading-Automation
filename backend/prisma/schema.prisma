@@ -250,7 +250,7 @@ model Order {
   quantity         Decimal @db.Decimal(30, 12)
   executedQuantity Decimal @default(0) @db.Decimal(30, 12)
   executedQuoteQty Decimal @default(0) @db.Decimal(30, 12)
-
+  attemptNumber Int @default(1)
   // Timestamps
   submittedAt    DateTime?
   filledAt       DateTime?
@@ -260,7 +260,7 @@ model Order {
   updatedAt      DateTime  @updatedAt
 
   @@unique([exchangeAccountId, exchangeOrderId])
-  @@unique([strategyLevelId, role, executionCycle])
+  @@unique([strategyLevelId, role, executionCycle, attemptNumber])
   @@index([userId, createdAt])
   @@index([strategyId, role])
   @@index([strategyLevelId, role])

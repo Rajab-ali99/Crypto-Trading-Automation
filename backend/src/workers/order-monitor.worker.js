@@ -49,56 +49,42 @@ export const startOrderMonitor = () => {
 
     console.log("Order monitor started.");
 
-    // 1. Synchronize active entry orders.
     const runSync = () =>
-        runJob(
-            "Order synchronization",
-            syncActiveOrders
-        );
+        runJob("Order synchronization", syncActiveOrders);
 
-    // 2. Reconcile uncertain entry submissions.
     const runReconciliation = () =>
-        runJob(
-            "Order reconciliation",
-            reconcileUncertainOrders
-        );
+        runJob("Order reconciliation", reconcileUncertainOrders);
 
-    // 3. Synchronize active OCO orders.
     const runOcoSync = () =>
-        runJob(
-            "OCO synchronization",
-            syncActiveOcoOrders
-        );
+        runJob("OCO synchronization", syncActiveOcoOrders);
 
-    // 4. Recover terminal entry orders missing TP/SL protection.
     const runOcoRecovery = () =>
-        runJob(
-            "OCO protection recovery",
-            recoverMissingOcoOrders
-        );
+        runJob("OCO protection recovery", recoverMissingOcoOrders);
 
-    // Run initial synchronization immediately.
-    runSync();
+    // Execute startup jobs sequentially.
+    const runStartupJobs = async () => {
+        await runSync();
+        await runReconciliation();
+        await runOcoSync();
+        await runOcoRecovery();
+    };
 
-    // Regular entry synchronization every 5 seconds.
-    monitoringInterval = setInterval(
-        runSync,
-        SYNC_INTERVAL
-    );
+    // Start the initial sequence.
+    runStartupJobs();
 
-    // Reconcile uncertain entries every 30 seconds.
+    // Schedule recurring jobs.
+    monitoringInterval = setInterval(runSync, SYNC_INTERVAL);
+
     reconciliationInterval = setInterval(
         runReconciliation,
         RECONCILIATION_INTERVAL
     );
 
-    // Synchronize OCO orders every 10 seconds.
     ocoSyncInterval = setInterval(
         runOcoSync,
         OCO_SYNC_INTERVAL
     );
 
-    // Recover missing TP/SL protection every 30 seconds.
     ocoRecoveryInterval = setInterval(
         runOcoRecovery,
         OCO_RECOVERY_INTERVAL
