@@ -1385,6 +1385,33 @@ const createOcoForEntryIfMissing = async (entryOrder) => {
     }
 };
 
+const assertStrategyRunningForEntry = async ({
+    userId,
+    strategyId,
+    executionCycle,
+}) => {
+    const strategy = await prisma.tradingStrategy.findFirst({
+        where: {
+            id: strategyId,
+            userId,
+        },
+        select: {
+            status: true,
+            executionCycle: true,
+        },
+    });
+
+    if (
+        !strategy ||
+        strategy.status !== "RUNNING" ||
+        strategy.executionCycle !== executionCycle
+    ) {
+        throw new ApiError(
+            409,
+            "Strategy is stopped or its execution cycle has changed. Entry order was not submitted."
+        );
+    }
+};
 export const submitEntryOrder = async ({
     userId,
     strategyId,
@@ -1411,6 +1438,12 @@ export const submitEntryOrder = async ({
         executionCycle,
     } = preparedOrder;
 
+    await assertStrategyRunningForEntry({
+        userId,
+        strategyId: preparedStrategyId,
+        executionCycle,
+    });
+
     // 2. Generate a unique Binance client order ID.
     const clientOrderId = `bp${randomBytes(16).toString("hex")}`;
 
@@ -1431,6 +1464,25 @@ export const submitEntryOrder = async ({
             executionCycle,
         },
     });
+
+    // Recheck immediately before contacting Binance.
+    try {
+        await assertStrategyRunningForEntry({
+            userId,
+            strategyId: preparedStrategyId,
+            executionCycle,
+        });
+    } catch (error) {
+        await prisma.order.update({
+            where: { id: order.id },
+            data: {
+                status: "CANCELED",
+                canceledAt: new Date(),
+            },
+        });
+
+        throw error;
+    }
 
     let exchangeResponse;
 

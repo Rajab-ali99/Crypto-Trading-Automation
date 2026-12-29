@@ -144,9 +144,11 @@ class StrategyEngineService {
     }
   }
 
+
   async evaluateStrategy(strategy, currentPrice) {
     if (strategy.status !== "RUNNING") return;
 
+    // Activate the upper ladder when its main trigger is reached.
     if (
       strategy.upperEnabled &&
       strategy.upperTriggerStatus === "WAITING" &&
@@ -155,6 +157,7 @@ class StrategyEngineService {
       await this.activateTrigger(strategy, "UPPER");
     }
 
+    // Activate the lower ladder when its main trigger is reached.
     if (
       strategy.lowerEnabled &&
       strategy.lowerTriggerStatus === "WAITING" &&
@@ -162,7 +165,33 @@ class StrategyEngineService {
     ) {
       await this.activateTrigger(strategy, "LOWER");
     }
+
+    // Evaluate the upper ladder independently.
+    if (
+      strategy.upperEnabled &&
+      strategy.upperTriggerStatus === "ACTIVATED"
+    ) {
+      await this.evaluateLadderLevels(
+        strategy,
+        currentPrice,
+        "UPPER"
+      );
+    }
+
+    // Evaluate the lower ladder independently.
+    if (
+      strategy.lowerEnabled &&
+      strategy.lowerTriggerStatus === "ACTIVATED"
+    ) {
+      await this.evaluateLadderLevels(
+        strategy,
+        currentPrice,
+        "LOWER"
+      );
+    }
   }
+
+
 
 
   async activateTrigger(strategy, triggerType) {
@@ -238,7 +267,6 @@ class StrategyEngineService {
       ? "upperActivatedAt"
       : "lowerActivatedAt";
 
-    // Atomically activate the trigger and save its levels.
     const activated = await prisma.$transaction(async (tx) => {
       const result = await tx.tradingStrategy.updateMany({
         where: {
@@ -276,43 +304,70 @@ class StrategyEngineService {
 
     if (!activated) return;
 
-    // Update in-memory strategy state.
     strategy[statusField] = "ACTIVATED";
     strategy[activatedAtField] = new Date();
 
     console.log(
       `${triggerType} (${direction}) trigger activated for ${strategy.symbol}. Cycle ${executionCycle}. ${levels.length} levels saved.`
     );
+  }
 
-    // An exchange account is required to submit entry orders.
-    if (!strategy.exchangeAccountId) {
-      console.error(
-        `Cannot submit ${triggerType} entry orders for strategy ${strategy.id}: no exchange account configured.`
-      );
-      return;
-    }
 
-    // Fetch the persisted levels so we have their database IDs.
-    const savedLevels = await prisma.strategyLevel.findMany({
+  async evaluateLadderLevels(strategy, currentPrice, triggerType) {
+    const isUpper = triggerType === "UPPER";
+
+    const side = isUpper ? "BUY" : "SELL";
+
+    const executionCycle = strategy.executionCycle;
+
+    // Fetch levels belonging to this activated ladder and cycle.
+    const levels = await prisma.strategyLevel.findMany({
       where: {
         strategyId: strategy.id,
         executionCycle,
-        side: levels[0].side,
+        side,
       },
       orderBy: {
         levelNumber: "asc",
       },
     });
 
-    if (savedLevels.length !== levels.length) {
-      console.error(
-        `Expected ${levels.length} levels but found ${savedLevels.length} for strategy ${strategy.id}, cycle ${executionCycle}.`
-      );
-      return;
-    }
+    for (const level of levels) {
 
-    // Submit each saved level as an independent entry order.
-    for (const level of savedLevels) {
+      const currentStrategy = await prisma.tradingStrategy.findFirst({
+        where: {
+          id: strategy.id,
+          userId: strategy.userId,
+        },
+        select: {
+          status: true,
+          executionCycle: true,
+        },
+      });
+
+      if (
+        !currentStrategy ||
+        currentStrategy.status !== "RUNNING" ||
+        currentStrategy.executionCycle !== executionCycle
+      ) {
+        console.log(
+          `Strategy ${strategy.id} is stopped or its execution cycle changed. Remaining entry orders skipped.`
+        );
+
+        return;
+      }
+
+      const levelPrice = Number(level.price);
+
+      // Check whether this individual level's price has been reached.
+      const priceReached = isUpper
+        ? currentPrice >= levelPrice
+        : currentPrice <= levelPrice;
+
+      if (!priceReached) {
+        continue;
+      }
+
       try {
         const order = await submitEntryOrder({
           userId: strategy.userId,
@@ -322,16 +377,28 @@ class StrategyEngineService {
         });
 
         console.log(
-          `Entry order submitted: strategy=${strategy.id}, level=${level.levelNumber}, order=${order.id}, status=${order.status}`
+          `Entry order submitted: strategy=${strategy.id}, ladder=${triggerType}, level=${level.levelNumber}, price=${levelPrice}, order=${order.id}, status=${order.status}`
         );
       } catch (error) {
+        // A P2002 means another execution already created
+        // the ENTRY record for this level and cycle.
+        if (error.code === "P2002") {
+          continue;
+        }
+
+        // An existing order also means this level must not be resubmitted.
+        if (error.statusCode === 409 || error.status === 409) {
+          continue;
+        }
+
         console.error(
-          `Entry submission failed: strategy=${strategy.id}, level=${level.levelNumber}:`,
+          `Entry submission failed: strategy=${strategy.id}, ladder=${triggerType}, level=${level.levelNumber}:`,
           error.message
         );
       }
     }
   }
+
 
 }
 

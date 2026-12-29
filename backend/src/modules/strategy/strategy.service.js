@@ -412,36 +412,47 @@ export const stopStrategy = async (userId, strategyId) => {
     throw new ApiError(400, "Strategy ID is required");
   }
 
-  const strategy = await prisma.tradingStrategy.findFirst({
+  const result = await prisma.tradingStrategy.updateMany({
     where: {
       id: strategyId,
       userId,
-    },
-  });
-
-  if (!strategy) {
-    throw new ApiError(404, "Strategy not found");
-  }
-
-  if (strategy.status !== "RUNNING" && strategy.status !== "PAUSED") {
-    throw new ApiError(
-      400,
-      "Only running or paused strategies can be stopped"
-    );
-  }
-
-  const updatedStrategy = await prisma.tradingStrategy.update({
-    where: {
-      id: strategyId,
+      status: {
+        in: ["RUNNING", "PAUSED"],
+      },
     },
     data: {
       status: "STOPPED",
     },
   });
 
+  if (result.count === 0) {
+    const strategy = await prisma.tradingStrategy.findFirst({
+      where: {
+        id: strategyId,
+        userId,
+      },
+      select: {
+        id: true,
+      },
+    });
+
+    if (!strategy) {
+      throw new ApiError(404, "Strategy not found");
+    }
+
+    throw new ApiError(
+      400,
+      "Only running or paused strategies can be stopped"
+    );
+  }
+
   strategyEngineService.unregisterStrategy(strategyId);
 
-  return updatedStrategy;
+  return await prisma.tradingStrategy.findUnique({
+    where: {
+      id: strategyId,
+    },
+  });
 };
 
 
