@@ -2447,28 +2447,32 @@ export const recoverMissingOcoOrders = async () => {
     ];
 
     // Step 1: Find terminal entry orders with actual executions.
-    const entryOrders = await prisma.order.findMany({
-        where: {
-            role: "ENTRY",
-            status: {
-                in: eligibleStatuses,
-            },
-            executedQuantity: {
-                gt: 0,
-            },
+  
+const entryOrders = await prisma.order.findMany({
+    where: {
+        role: "ENTRY",
+        status: {
+            in: eligibleStatuses,
         },
-        select: {
-            id: true,
-            userId: true,
-            executedQuantity: true,
-            strategyLevelId: true,
-            executionCycle: true,
+        executedQuantity: {
+            gt: 0,
         },
-        orderBy: {
-            updatedAt: "asc",
-        },
-        take: 100,
-    });
+    },
+    select: {
+        id: true,
+        userId: true,
+        role: true,
+        status: true,
+        executedQuantity: true,
+        strategyLevelId: true,
+        executionCycle: true,
+    },
+    orderBy: {
+        updatedAt: "asc",
+    },
+    take: 100,
+});
+
 
     const results = {
         checked: entryOrders.length,
