@@ -227,6 +227,7 @@ model Order {
   strategyId        String
   strategyLevelId   String
   exchangeAccountId String
+  commissions       OrderCommission[]
   user              User                @relation(fields: [userId], references: [id], onDelete: Restrict)
   strategy          TradingStrategy     @relation(fields: [strategyId], references: [id], onDelete: Restrict)
   strategyLevel     StrategyLevel       @relation(fields: [strategyLevelId], references: [id], onDelete: Restrict)
@@ -244,20 +245,19 @@ model Order {
   clientOrderListId   String?
 
   // Price and quantity
-  price     Decimal? @db.Decimal(30, 12)
-  stopPrice Decimal? @db.Decimal(30, 12)
-
-  quantity         Decimal @db.Decimal(30, 12)
-  executedQuantity Decimal @default(0) @db.Decimal(30, 12)
-  executedQuoteQty Decimal @default(0) @db.Decimal(30, 12)
-  attemptNumber Int @default(1)
+  price            Decimal?  @db.Decimal(30, 12)
+  stopPrice        Decimal?  @db.Decimal(30, 12)
+  quantity         Decimal   @db.Decimal(30, 12)
+  executedQuantity Decimal   @default(0) @db.Decimal(30, 12)
+  executedQuoteQty Decimal   @default(0) @db.Decimal(30, 12)
+  attemptNumber    Int       @default(1)
   // Timestamps
-  submittedAt    DateTime?
-  filledAt       DateTime?
-  canceledAt     DateTime?
-  executionCycle Int
-  createdAt      DateTime  @default(now())
-  updatedAt      DateTime  @updatedAt
+  submittedAt      DateTime?
+  filledAt         DateTime?
+  canceledAt       DateTime?
+  executionCycle   Int
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
 
   @@unique([exchangeAccountId, exchangeOrderId])
   @@unique([strategyLevelId, role, executionCycle, attemptNumber])
@@ -297,4 +297,21 @@ enum ExchangeOrderStatus {
   REJECTED
   EXPIRED
   UNKNOWN
+}
+
+// OrderCommission model
+
+model OrderCommission {
+  id      String  @id @default(cuid())
+  orderId String
+  asset   String
+  amount  Decimal @db.Decimal(30, 18)
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([orderId, asset])
+  @@index([orderId])
 }

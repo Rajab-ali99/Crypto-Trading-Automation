@@ -8,6 +8,104 @@ import {
 } from "../exchange/exchange.service.js";
 import { classifyBinanceError } from "../exchange/adapters/binance-error.util.js";
 
+
+
+const syncOrderCommissions = async ({
+    adapter,
+    symbol,
+    exchangeOrderId,
+    orderId,
+}) => {
+    try {
+        if (
+            !adapter ||
+            !symbol ||
+            exchangeOrderId == null ||
+            !orderId
+        ) {
+            return [];
+        }
+
+        // 1. Retrieve executions for this Binance order.
+        const trades = await adapter.getMyTrades({
+            symbol,
+            orderId: exchangeOrderId,
+        });
+
+        if (!Array.isArray(trades) || trades.length === 0) {
+            return [];
+        }
+
+        // 2. Aggregate commission amounts by asset.
+        const commissions = new Map();
+
+        for (const trade of trades) {
+            if (
+                trade.orderId != null &&
+                String(trade.orderId) !== String(exchangeOrderId)
+            ) {
+                continue;
+            }
+
+            if (
+                trade.commission == null ||
+                !trade.commissionAsset
+            ) {
+                continue;
+            }
+
+            const amount = new Decimal(trade.commission);
+
+            if (!amount.isFinite() || amount.lt(0)) {
+                continue;
+            }
+
+            const asset = trade.commissionAsset;
+
+            commissions.set(
+                asset,
+                (commissions.get(asset) || new Decimal(0)).plus(amount)
+            );
+        }
+
+        // 3. Save each asset separately.
+        const savedCommissions = [];
+
+        for (const [asset, amount] of commissions.entries()) {
+            const saved = await prisma.orderCommission.upsert({
+                where: {
+                    orderId_asset: {
+                        orderId,
+                        asset,
+                    },
+                },
+                create: {
+                    orderId,
+                    asset,
+                    amount: amount.toFixed(),
+                },
+                update: {
+                    amount: amount.toFixed(),
+                },
+            });
+
+            savedCommissions.push(saved);
+        }
+
+        return savedCommissions;
+    } catch (error) {
+        // Commission synchronization should not interrupt order execution.
+        console.warn(
+            `Unable to synchronize commissions for order ${exchangeOrderId}:`,
+            error.message
+        );
+
+        return [];
+    }
+};
+
+
+
 const markOcoPairUnknown = async (ocoOrders) => {
     const eligibleOrders = ocoOrders.filter(
         (order) => ["PENDING", "UNKNOWN"].includes(order.status)
@@ -1504,6 +1602,14 @@ export const submitOcoExitOrder = async (preparedOco) => {
             },
         });
 
+        // Synchronize Binance execution commissions.
+        await syncOrderCommissions({
+            adapter,
+            symbol,
+            exchangeOrderId: exchangeOrder.orderId,
+            orderId: localOrder.id,
+        });
+
         return {
             success: true,
             exitType: "MARKET",
@@ -1744,6 +1850,23 @@ export const submitOcoExitOrder = async (preparedOco) => {
                 data: getOrderUpdate(belowExchangeOrder, belowStatus),
             }),
         ]);
+
+    // Synchronize commissions for both OCO legs independently.
+    await Promise.all([
+        syncOrderCommissions({
+            adapter,
+            symbol,
+            exchangeOrderId: aboveExchangeOrder.orderId,
+            orderId: aboveOrder.id,
+        }),
+
+        syncOrderCommissions({
+            adapter,
+            symbol,
+            exchangeOrderId: belowExchangeOrder.orderId,
+            orderId: belowOrder.id,
+        }),
+    ]);
 
     return {
         success: true,
@@ -2405,6 +2528,13 @@ export const submitEntryOrder = async ({
         },
     });
 
+    await syncOrderCommissions({
+        adapter,
+        symbol,
+        exchangeOrderId: exchangeResponse.orderId,
+        orderId: order.id,
+    });
+
     // 7. Create OCO protection for confirmed executed quantities
     // when the entry order has reached a terminal state.
     const eligibleTerminalStatuses = [
@@ -2447,31 +2577,31 @@ export const recoverMissingOcoOrders = async () => {
     ];
 
     // Step 1: Find terminal entry orders with actual executions.
-  
-const entryOrders = await prisma.order.findMany({
-    where: {
-        role: "ENTRY",
-        status: {
-            in: eligibleStatuses,
+
+    const entryOrders = await prisma.order.findMany({
+        where: {
+            role: "ENTRY",
+            status: {
+                in: eligibleStatuses,
+            },
+            executedQuantity: {
+                gt: 0,
+            },
         },
-        executedQuantity: {
-            gt: 0,
+        select: {
+            id: true,
+            userId: true,
+            role: true,
+            status: true,
+            executedQuantity: true,
+            strategyLevelId: true,
+            executionCycle: true,
         },
-    },
-    select: {
-        id: true,
-        userId: true,
-        role: true,
-        status: true,
-        executedQuantity: true,
-        strategyLevelId: true,
-        executionCycle: true,
-    },
-    orderBy: {
-        updatedAt: "asc",
-    },
-    take: 100,
-});
+        orderBy: {
+            updatedAt: "asc",
+        },
+        take: 100,
+    });
 
 
     const results = {
@@ -2724,6 +2854,13 @@ export const syncOrderStatus = async ({
             id: order.id,
         },
         data: updateData,
+    });
+
+    await syncOrderCommissions({
+        adapter,
+        symbol: order.strategy.symbol,
+        exchangeOrderId: exchangeOrder.orderId,
+        orderId: order.id,
     });
 
     const terminalStatuses = [
@@ -3051,6 +3188,22 @@ export const syncOcoOrderList = async ({
                 stopLossExchangeOrder,
                 stopLossStatus
             ),
+        }),
+    ]);
+
+    await Promise.all([
+        syncOrderCommissions({
+            adapter,
+            symbol,
+            exchangeOrderId: takeProfitExchangeOrder.orderId,
+            orderId: takeProfitOrder.id,
+        }),
+
+        syncOrderCommissions({
+            adapter,
+            symbol,
+            exchangeOrderId: stopLossExchangeOrder.orderId,
+            orderId: stopLossOrder.id,
         }),
     ]);
 
@@ -3483,6 +3636,13 @@ export const cancelAndConfirmPartialEntry = async ({
             id: order.id,
         },
         data: updateData,
+    });
+
+    await syncOrderCommissions({
+        adapter,
+        symbol,
+        exchangeOrderId: exchangeOrder.orderId,
+        orderId: order.id,
     });
 
     return {

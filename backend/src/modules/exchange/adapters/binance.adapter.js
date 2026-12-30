@@ -182,6 +182,12 @@ class BinanceAdapter extends ExchangeAdapter {
 
     return response.data();
   }
+
+  // Retrieve executions and commissions for a specific order
+  async getMyTrades(tradeParams) {
+    const response = await this.client.restAPI.myTrades(tradeParams);
+    return response.data();
+  }
 }
 
 export default BinanceAdapter;
