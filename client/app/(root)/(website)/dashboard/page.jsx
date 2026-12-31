@@ -1,106 +1,286 @@
-"use client";
-import React from 'react';
-import { 
-  AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer 
-} from 'recharts';
-import { FiTrendingUp, FiActivity, FiDollarSign, FiBox } from 'react-icons/fi';
 
-// Dummy Chart Data
-const data = [
-  { name: 'Mon', value: 4000 }, { name: 'Tue', value: 4200 },
-  { name: 'Wed', value: 4100 }, { name: 'Thu', value: 4600 },
-  { name: 'Fri', value: 4800 }, { name: 'Sat', value: 5100 },
-  { name: 'Sun', value: 5350 },
-];
+"use client";
+
+import React from "react";
+import {
+  FiActivity,
+  FiArrowDownRight,
+  FiArrowUpRight,
+  FiCheckCircle,
+  FiClock,
+  FiRefreshCw,
+  FiTrendingUp,
+  FiXCircle,
+} from "react-icons/fi";
+
+import { useOrders } from "@/lib/hooks/useOrders";
 
 export default function DashboardOverview() {
+  const {
+    data,
+    isLoading,
+    isError,
+    refetch,
+    isFetching,
+  } = useOrders({ page: 1, limit: 5 });
+
+  const statistics = data?.statistics ?? {};
+  const trades = data?.trades ?? [];
+
+  const activeTrades = trades.filter((trade) =>
+    ["RUNNING", "PENDING"].includes(trade.status)
+  );
+
+  const completedTrades = Number(statistics.completedTrades ?? 0);
+  const winRate = Number(statistics.winRate ?? 0);
+
+  const netPnlAvailable = statistics.netPnlAvailable === true;
+
+  const pnl = netPnlAvailable
+    ? Number(statistics.netPnl ?? 0)
+    : null;
+
+  const formatMoney = (value) =>
+    new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency: data?.currency ?? "USD",
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }).format(value);
+
+  const formatDate = (date) => {
+    if (!date) return "Recently";
+    return new Date(date).toLocaleString();
+  };
+
+  if (isLoading) {
+    return (
+      <div className="p-6 text-slate-500">
+        Loading dashboard...
+      </div>
+    );
+  }
+
+  if (isError) {
+    return (
+      <div className="rounded-2xl border border-red-200 dark:border-red-900 bg-white dark:bg-slate-900 p-6">
+        <p className="text-red-500 font-medium">
+          Unable to load dashboard data.
+        </p>
+        <button
+          onClick={() => refetch()}
+          className="mt-3 text-sm text-blue-500"
+        >
+          Try again
+        </button>
+      </div>
+    );
+  }
+
   return (
-    <div className="space-y-6 animate-in fade-in slide-in-from-bottom-4 duration-500">
-      
-      <div className="flex justify-between items-center">
-        <h2 className="text-2xl font-bold">Overview</h2>
-        <div className="flex items-center gap-2 px-3 py-1 bg-green-50 dark:bg-green-900/20 text-green-600 dark:text-green-400 rounded-full text-sm font-medium border border-green-200 dark:border-green-800/50">
-          <span className="relative flex h-2 w-2">
-            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-75"></span>
-            <span className="relative inline-flex rounded-full h-2 w-2 bg-green-500"></span>
-          </span>
-          Bot is Running
+    <div className="space-y-6 animate-in fade-in duration-500">
+
+      {/* Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-bold text-slate-900 dark:text-white">
+            Overview
+          </h1>
+          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
+            Your trading performance at a glance.
+          </p>
         </div>
+
+        <button
+          onClick={() => refetch()}
+          disabled={isFetching}
+          className="flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-800 px-4 py-2 text-sm text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
+        >
+          <FiRefreshCw className={isFetching ? "animate-spin" : ""} />
+          Refresh
+        </button>
       </div>
 
-      {/* Stats Grid */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
-        <StatCard 
-          title="Current P&L" 
-          value="+$1,350.50" 
-          subtitle="+18.62% this week"
-          icon={<FiTrendingUp className="text-green-500" />}
-          trend="up"
+      {/* Performance Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+
+        <StatCard
+          title="Today's Net P&L"
+          value={pnl === null ? "N/A" : formatMoney(pnl)}
+          subtitle={
+            pnl === null
+              ? "Commission conversion unavailable"
+              : "Completed trades"
+          }
+          icon={<FiTrendingUp />}
+          color={pnl === null ? "slate" : pnl >= 0 ? "green" : "red"}
         />
-        <StatCard 
-          title="Selected Pair" 
-          value="BTC / USDT" 
-          subtitle="Binance Connected"
-          icon={<FiActivity className="text-blue-500" />}
+
+        <StatCard
+          title="Active Trades"
+          value={activeTrades.length}
+          subtitle="Running and pending"
+          icon={<FiActivity />}
+          color="blue"
         />
-        <StatCard 
-          title="Allocated Capital" 
-          value="$10,000.00" 
-          subtitle="$4,250.00 in open orders"
-          icon={<FiDollarSign className="text-amber-500" />}
+
+        <StatCard
+          title="Completed Trades"
+          value={completedTrades}
+          subtitle={`${statistics.totalTrades ?? 0} total trades today`}
+          icon={<FiCheckCircle />}
+          color="purple"
         />
-        <StatCard 
-          title="Open / Filled Orders" 
-          value="4 / 12" 
-          subtitle="Grid strategy active"
-          icon={<FiBox className="text-purple-500" />}
+
+        <StatCard
+          title="Win Rate"
+          value={`${winRate.toFixed(2)}%`}
+          subtitle={`${statistics.winningTrades ?? 0} winning trades`}
+          icon={<FiTrendingUp />}
+          color="amber"
         />
+
       </div>
 
-      {/* Chart Section */}
-      <div className="bg-white dark:bg-slate-900 p-6 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm">
-        <h3 className="text-lg font-semibold mb-6">Performance History</h3>
-        <div className="h-72 w-full">
-          <ResponsiveContainer width="100%" height="100%">
-            <AreaChart data={data} margin={{ top: 10, right: 0, left: -20, bottom: 0 }}>
-              <defs>
-                <linearGradient id="colorValue" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="5%" stopColor="#16a34a" stopOpacity={0.3}/>
-                  <stop offset="95%" stopColor="#16a34a" stopOpacity={0}/>
-                </linearGradient>
-              </defs>
-              <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="currentColor" className="text-slate-200 dark:text-slate-800" />
-              <XAxis dataKey="name" axisLine={false} tickLine={false} tick={{fill: '#64748b'}} />
-              <YAxis axisLine={false} tickLine={false} tick={{fill: '#64748b'}} />
-              <Tooltip 
-                contentStyle={{ backgroundColor: 'var(--tw-bg-opacity)', borderRadius: '8px', border: 'none', boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.1)' }}
-                itemStyle={{ color: '#16a34a', fontWeight: 'bold' }}
-              />
-              <Area type="monotone" dataKey="value" stroke="#16a34a" strokeWidth={3} fillOpacity={1} fill="url(#colorValue)" />
-            </AreaChart>
-          </ResponsiveContainer>
+      {/* Recent Trading Activity */}
+      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-sm overflow-hidden">
+
+        <div className="flex items-center justify-between p-5 border-b border-slate-200 dark:border-slate-800">
+          <div>
+            <h2 className="text-lg font-semibold text-slate-900 dark:text-white">
+              Recent Trading Activity
+            </h2>
+            <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
+              Your latest logical trades and executions.
+            </p>
+          </div>
+
+          <a
+            href="/dashboard/orders"
+            className="text-sm font-medium text-blue-500 hover:text-blue-600"
+          >
+            View all
+          </a>
         </div>
-      </div>
+
+        {trades.length === 0 ? (
+          <div className="py-14 text-center">
+            <FiActivity className="mx-auto text-3xl text-slate-400 mb-3" />
+            <p className="font-medium text-slate-700 dark:text-slate-200">
+              No trading activity yet
+            </p>
+            <p className="text-sm text-slate-500 mt-1">
+              Your recent trades will appear here.
+            </p>
+          </div>
+        ) : (
+          <div className="divide-y divide-slate-100 dark:divide-slate-800">
+            {trades.map((trade, index) => {
+              const gross = trade.pnl?.gross;
+              const net = trade.pnl?.net;
+
+              const tradePnl = net?.isAvailable
+                ? Number(net.amount)
+                : gross?.isAvailable
+                  ? Number(gross.amount)
+                  : null;
+
+              const isPositive = tradePnl !== null && tradePnl >= 0;
+              const isRunning = ["RUNNING", "PENDING"].includes(trade.status);
+
+              return (
+                <div
+                  key={trade.id ?? `${trade.symbol}-${index}`}
+                  className="flex flex-wrap items-center justify-between gap-4 px-5 py-4 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className={`p-2.5 rounded-xl ${
+                      isRunning
+                        ? "bg-blue-50 dark:bg-blue-900/20 text-blue-500"
+                        : "bg-slate-100 dark:bg-slate-800 text-slate-500"
+                    }`}>
+                      {isRunning ? <FiClock /> : <FiActivity />}
+                    </div>
+
+                    <div className="min-w-0">
+                      <p className="font-semibold text-slate-900 dark:text-white">
+                        {trade.symbol}
+                      </p>
+                      <p className="text-xs text-slate-500 mt-1">
+                        {trade.strategy?.name ?? "Trading Strategy"} ·{" "}
+                        {formatDate(trade.latestActivity)}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-4">
+                    <span className={`text-xs px-2.5 py-1 rounded-full font-medium ${
+                      isRunning
+                        ? "bg-blue-50 dark:bg-blue-900/20 text-blue-600 dark:text-blue-400"
+                        : trade.status === "COMPLETED"
+                          ? "bg-green-50 dark:bg-green-900/20 text-green-600 dark:text-green-400"
+                          : "bg-slate-100 dark:bg-slate-800 text-slate-500"
+                    }`}>
+                      {trade.status}
+                    </span>
+
+                    <div className="text-right min-w-[95px]">
+                      <p className={`font-semibold text-sm ${
+                        tradePnl === null
+                          ? "text-slate-400"
+                          : isPositive
+                            ? "text-green-500"
+                            : "text-red-500"
+                      }`}>
+                        {tradePnl === null
+                          ? "N/A"
+                          : `${isPositive ? "+" : ""}${formatMoney(tradePnl)}`}
+                      </p>
+                      <p className="text-[11px] text-slate-400 mt-1">
+                        {net?.isAvailable ? "Net P&L" : "Gross P&L"}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+      </section>
+
     </div>
   );
 }
 
-// Reusable Stat Card Component
-function StatCard({ title, value, subtitle, icon, trend }) {
+function StatCard({ title, value, subtitle, icon, color }) {
+  const colors = {
+    green: "text-green-500 bg-green-50 dark:bg-green-900/20",
+    red: "text-red-500 bg-red-50 dark:bg-red-900/20",
+    blue: "text-blue-500 bg-blue-50 dark:bg-blue-900/20",
+    purple: "text-purple-500 bg-purple-50 dark:bg-purple-900/20",
+    amber: "text-amber-500 bg-amber-50 dark:bg-amber-900/20",
+    slate: "text-slate-500 bg-slate-100 dark:bg-slate-800",
+  };
+
   return (
-    <div className="bg-white dark:bg-slate-900 p-6 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col justify-between hover:border-green-500/50 transition-colors duration-300">
-      <div className="flex justify-between items-start mb-4">
-        <h3 className="text-sm font-medium text-slate-500 dark:text-slate-400">{title}</h3>
-        <div className="p-2 bg-slate-50 dark:bg-slate-800 rounded-lg">
+    <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-sm hover:border-blue-400/50 transition-colors">
+      <div className="flex items-center justify-between mb-5">
+        <p className="text-sm font-medium text-slate-500 dark:text-slate-400">
+          {title}
+        </p>
+        <div className={`p-2.5 rounded-xl ${colors[color]}`}>
           {icon}
         </div>
       </div>
-      <div>
-        <h4 className={`text-2xl font-bold ${trend === 'up' ? 'text-green-600 dark:text-green-400' : ''}`}>
-          {value}
-        </h4>
-        <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">{subtitle}</p>
-      </div>
+
+      <h3 className="text-2xl font-bold text-slate-900 dark:text-white">
+        {value}
+      </h3>
+
+      <p className="text-xs text-slate-500 dark:text-slate-400 mt-2">
+        {subtitle}
+      </p>
     </div>
   );
 }
