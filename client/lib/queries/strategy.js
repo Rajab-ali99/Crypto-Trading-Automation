@@ -9,4 +9,9 @@ export const strategyKeys = {
     ...strategyKeys.details(),
     strategyId,
   ],
+
+  monitoring: () => [
+    ...strategyKeys.all,
+    "monitoring",
+  ],
 };

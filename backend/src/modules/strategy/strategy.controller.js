@@ -148,3 +148,17 @@ export const resetStrategyTriggers = asyncHandler(
     });
   }
 );
+
+// Get dashboard bot monitoring
+export const getDashboardMonitoring = asyncHandler(
+  async (req, res) => {
+    const monitoring =
+      await strategyService.getDashboardMonitoring(req.user.id);
+
+    res.status(200).json({
+      success: true,
+      message: "Dashboard bot monitoring fetched successfully",
+      data: monitoring,
+    });
+  }
+);

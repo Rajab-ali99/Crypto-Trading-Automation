@@ -504,5 +504,52 @@ export const resetStrategyTriggers = async (userId, strategyId) => {
   return updatedStrategy;
 };
 
+export const getDashboardMonitoring = async (userId) => {
+  if (!userId) {
+    throw new ApiError(401, "Unauthorized");
+  }
+
+  const strategies = await prisma.tradingStrategy.findMany({
+    where: {
+      userId,
+    },
+    select: {
+      id: true,
+      name: true,
+      symbol: true,
+      status: true,
+      updatedAt: true,
+    },
+    orderBy: {
+      createdAt: "desc",
+    },
+  });
+
+  const summary = {
+    total: strategies.length,
+    running: 0,
+    stopped: 0,
+    paused: 0,
+    errors: 0,
+  };
+
+  const monitoredStrategies = strategies.map((strategy) => {
+    summary[strategy.status.toLowerCase()]++;
+
+    return {
+      ...strategy,
+      engineRegistered:
+        strategy.status === "RUNNING"
+          ? strategyEngineService.isStrategyRegistered(strategy.id)
+          : false,
+    };
+  });
+
+  return {
+    summary,
+    strategies: monitoredStrategies,
+  };
+};
+
 
 

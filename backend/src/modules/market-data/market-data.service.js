@@ -1,6 +1,6 @@
 
 import BinanceMarketDataAdapter from "./adapters/binance-market-data.adapter.js";
-
+import axios from "axios";
 class MarketDataService {
   constructor() {
     this.streams = new Map();
@@ -90,6 +90,64 @@ class MarketDataService {
     const streamKey = `${isTestnet ? "TESTNET" : "MAINNET"}:${symbol.toUpperCase()}`;
 
     return this.streams.get(streamKey)?.latestPrice ?? null;
+  }
+
+  async get24HourTickers(symbols) {
+    if (!Array.isArray(symbols) || symbols.length === 0) {
+      return [];
+    }
+
+    const baseUrl = "https://api.binance.com";
+
+    const response = await axios.get(
+      `${baseUrl}/api/v3/ticker/24hr`,
+      {
+        params: {
+          symbols: JSON.stringify(
+            symbols.map((symbol) => symbol.toUpperCase())
+          ),
+        },
+        timeout: 5000,
+      }
+    );
+
+    return response.data.map((ticker) => ({
+      symbol: ticker.symbol,
+      price: Number(ticker.lastPrice),
+      change24h: Number(ticker.priceChangePercent),
+      high24h: Number(ticker.highPrice),
+      low24h: Number(ticker.lowPrice),
+      volume24h: Number(ticker.volume),
+    }));
+  }
+
+  async subscribeWatchlist(symbols, callback, isTestnet = true) {
+    if (!Array.isArray(symbols) || typeof callback !== "function") {
+      throw new Error("Symbols and callback are required");
+    }
+
+    const unsubscribeFunctions = [];
+
+    try {
+      for (const symbol of symbols) {
+        const unsubscribe = await this.subscribe(
+          symbol,
+          (priceData) => {
+            callback(priceData);
+          },
+          isTestnet
+        );
+
+        unsubscribeFunctions.push(unsubscribe);
+      }
+    } catch (error) {
+      unsubscribeFunctions.forEach((unsubscribe) => unsubscribe());
+      throw error;
+    }
+
+    return () => {
+      unsubscribeFunctions.forEach((unsubscribe) => unsubscribe());
+    };
   }
 }
 

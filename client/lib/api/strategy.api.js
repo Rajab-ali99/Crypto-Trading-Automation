@@ -64,3 +64,11 @@ export const resetStrategyTriggers = async (strategyId) => {
 
   return response.data;
 };
+
+export const getDashboardMonitoring = async () => {
+  const response = await api.get(
+    "/api/strategies/dashboard/monitoring"
+  );
+
+  return response.data;
+};

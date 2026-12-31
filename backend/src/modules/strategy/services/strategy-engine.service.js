@@ -105,6 +105,10 @@ class StrategyEngineService {
     };
   }
 
+  isStrategyRegistered(strategyId) {
+    return this.strategyIndex.has(strategyId);
+  }
+
   getLatestPrices() {
     const prices = [];
 

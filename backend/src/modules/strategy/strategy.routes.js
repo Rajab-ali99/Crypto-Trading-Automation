@@ -62,4 +62,11 @@ router.patch(
   strategyController.resetStrategyTriggers
 );
 
+// Dashboard bot monitoring
+router.get(
+  "/dashboard/monitoring",
+  authenticate,
+  strategyController.getDashboardMonitoring
+);
+
 export default router;
